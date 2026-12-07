@@ -1108,7 +1108,9 @@ export function searchCachedMedia(query, opts = {}) {
 
   const pageNum = Math.max(1, parseInt(page, 10) || 1);
   const limitNum = Math.max(1, parseInt(limit, 10) || 24);
-  const offset = excludeList.length > 0 ? 0 : (pageNum - 1) * limitNum;
+  const offset = opts.offset !== undefined
+    ? Math.max(0, parseInt(opts.offset, 10) || 0)
+    : (excludeList.length > 0 ? 0 : (pageNum - 1) * limitNum);
   sql += ' LIMIT ? OFFSET ?';
   params.push(limitNum, offset);
 
@@ -1211,7 +1213,9 @@ export function getCachedTrending(type = 'All', limit = 24, opts = {}) {
 
   const pageNum = Math.max(1, parseInt(page, 10) || 1);
   const limitNum = Math.max(1, parseInt(limit, 10) || 24);
-  const offset = excludeList.length > 0 ? 0 : (pageNum - 1) * limitNum;
+  const offset = opts.offset !== undefined
+    ? Math.max(0, parseInt(opts.offset, 10) || 0)
+    : (excludeList.length > 0 ? 0 : (pageNum - 1) * limitNum);
   sql += ' LIMIT ? OFFSET ?';
   params.push(limitNum, offset);
 

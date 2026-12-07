@@ -146,7 +146,7 @@ function mergeEntities(existing, incoming) {
   if (base.id && extra.id && base.id !== extra.id) {
     try {
       remapDuplicateCanonicalMedia(base.id, extra.id);
-    } catch (e) {}
+    } catch (e) { }
   }
 
   // Ensure Anime mediaType is retained if either is Anime
@@ -295,7 +295,7 @@ function calculateRelevance(item, query) {
 
       const isExact = (cleanChar === cleanQ || charName === qLower || cleanActor === cleanQ || actorName === qLower);
       const isPartial = (cleanChar && cleanChar.includes(cleanQ)) || (charName && charName.includes(qLower)) ||
-                        (cleanActor && cleanActor.includes(cleanQ)) || (actorName && actorName.includes(qLower));
+        (cleanActor && cleanActor.includes(cleanQ)) || (actorName && actorName.includes(qLower));
 
       if (isExact) {
         score += (c.role === 'MAIN' || !c.role) ? 24000 : 12000;
@@ -689,9 +689,9 @@ export class ProviderOrchestrator {
           item.totalSeasons = Math.max(item.totalSeasons || 1, seasonCount);
           try {
             await updateMediaTotalSeasons(item.id, seasonCount);
-          } catch (e) {}
+          } catch (e) { }
         }
-      } catch (e) {}
+      } catch (e) { }
     }));
 
     return items;
@@ -784,12 +784,22 @@ export class ProviderOrchestrator {
     const memCached = this._getCachedResponse(cacheKey);
     if (memCached) return memCached;
 
+    const hasExcludes = Boolean(excludeIds && String(excludeIds).trim());
+    const offsetNum = hasExcludes ? 0 : (pageNum - 1) * limitNum;
+
     // Single DB query: if cache already has enough items for this page, slice directly without a 2nd DB call
-    const cachedBefore = await getCachedTrending(type, limitNum * pageNum + 10, { animeFormat: activeAnimeFormat, page: 1, genre, sort, excludeIds });
-    if (cachedBefore.length >= pageNum * limitNum) {
-      const start = excludeIds ? 0 : (pageNum - 1) * limitNum;
-      const paged = cachedBefore.slice(start, start + limitNum);
-      const finalOut = stripHeavyListFields(this.applySorting(this.deduplicateEntities(paged), sort));
+    const cachedBefore = await getCachedTrending(type, limitNum + 15, {
+      animeFormat: activeAnimeFormat,
+      page: hasExcludes ? 1 : pageNum,
+      offset: offsetNum,
+      genre,
+      sort,
+      excludeIds
+    });
+    const dedupedBefore = this.deduplicateEntities(cachedBefore);
+    if (dedupedBefore.length >= limitNum) {
+      const paged = dedupedBefore.slice(0, limitNum);
+      const finalOut = stripHeavyListFields(this.applySorting(paged, sort));
       this._setCachedResponse(cacheKey, finalOut);
       return finalOut;
     }
@@ -823,7 +833,7 @@ export class ProviderOrchestrator {
 
     try {
       await saveCanonicalMediaBatch(merged);
-    } catch (e) {}
+    } catch (e) { }
 
     const excludeSet = new Set(
       (typeof excludeIds === 'string' ? excludeIds.split(',') : Array.from(excludeIds || []))
@@ -832,9 +842,17 @@ export class ProviderOrchestrator {
     );
 
     // Use canonical cache with strict non-overlapping LIMIT ? OFFSET ?
-    const cached = await getCachedTrending(type, limitNum, { animeFormat: activeAnimeFormat, page: pageNum, genre, sort, excludeIds });
-    if (cached.length >= limitNum) {
-      const resolved = await this.resolveSeriesSeasons(this.applySorting(this.deduplicateEntities(cached), sort));
+    const cached = await getCachedTrending(type, limitNum + 15, {
+      animeFormat: activeAnimeFormat,
+      page: hasExcludes ? 1 : pageNum,
+      offset: offsetNum,
+      genre,
+      sort,
+      excludeIds
+    });
+    const dedupedAfter = this.deduplicateEntities(cached);
+    if (dedupedAfter.length >= limitNum) {
+      const resolved = await this.resolveSeriesSeasons(this.applySorting(dedupedAfter.slice(0, limitNum), sort));
       const finalOut = stripHeavyListFields(resolved);
       this._setCachedResponse(cacheKey, finalOut);
       return finalOut;
@@ -908,7 +926,7 @@ export class ProviderOrchestrator {
     const merged = this.deduplicateEntities(rawResults);
     try {
       await saveCanonicalMediaBatch(merged);
-    } catch (e) {}
+    } catch (e) { }
 
     const excludeSet = new Set(
       (typeof excludeIds === 'string' ? excludeIds.split(',') : Array.from(excludeIds || []))
@@ -967,7 +985,7 @@ export class ProviderOrchestrator {
       const now = Date.now();
       const lastSynced = new Date(cached.lastSyncedAt || 0).getTime();
       const isAiring = cached.status === 'Airing';
-      
+
       // Dynamic TTL:
       // Airing titles: 3 hours TTL
       // Completed titles: 7 days TTL

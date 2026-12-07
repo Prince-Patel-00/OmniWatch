@@ -969,6 +969,8 @@ export function isSubsequentSeasonTitle(item) {
   return pattern.test(item.title);
 }
 
+const SUBSEQUENT_SEASON_PG_REGEX = '\\y(?:Season\\s+(?:[2-9]|\\d{2,})|[2-9]\\d*(?:nd|rd|th)\\s+Season|Final\\s+Season|Season\\s+Final|Cour\\s+(?:[2-9]|\\d{2,}))\\y';
+
 export async function searchCachedMedia(query, optsOrType = {}) {
   const opts = typeof optsOrType === 'string' ? { type: optsOrType } : (optsOrType || {});
   const {
@@ -996,40 +998,57 @@ export async function searchCachedMedia(query, optsOrType = {}) {
 
   if (tokens.length === 0 && !targetChar) return [];
 
-  let rows;
-  if (type && type !== 'All' && type !== 'Movie') {
-    rows = await sql`
-      SELECT * FROM cached_media
-      WHERE media_type = ${type}
-      ORDER BY popularity_score DESC LIMIT 250;
-    `;
-  } else {
-    rows = await sql`
-      SELECT * FROM cached_media
-      ORDER BY popularity_score DESC LIMIT 250;
-    `;
-  }
+  const typeParam = type || 'All';
+  const activeFormat = animeFormat !== 'All' ? animeFormat : (format !== 'All' ? format : 'All');
+  const formatFilter = (typeParam === 'Anime' && activeFormat !== 'All') ? activeFormat : '';
+  const genreFilter = (genre && genre !== 'All') ? genre.trim() : '';
+  const excludeList = (typeof excludeIds === 'string' ? excludeIds.split(',') : Array.from(excludeIds || []))
+    .map(s => String(s).trim())
+    .filter(Boolean);
+  const excludeSet = new Set(excludeList);
+
+  const pageNum = Math.max(1, parseInt(page, 10) || 1);
+  const limitNum = Math.max(1, parseInt(limit, 10) || 24);
+  const offset = excludeSet.size > 0 ? 0 : (pageNum - 1) * limitNum;
+  const sqlLimit = Math.max(offset + limitNum + 50, 250);
+
+  const t0 = targetChar ? '' : (tokens[0] || '');
+  const t1 = targetChar ? '' : (tokens[1] || '');
+  const t2 = targetChar ? '' : (tokens[2] || '');
+
+  const rows = await sql`
+    SELECT id, media_type, format, title, original_title, romaji_title, slug,
+           LEFT(synopsis, 280) AS synopsis, release_date, release_year, status,
+           rating, popularity_score, poster_url, backdrop_url, genres_json, cast_json,
+           total_seasons, total_episodes, next_airing_episode, next_airing_at
+    FROM cached_media
+    WHERE (${typeParam} = 'All'
+           OR (${typeParam} = 'Movie' AND (media_type = 'Movie' OR format = 'Movie'))
+           OR (${typeParam} <> 'Movie' AND media_type = ${typeParam}))
+      AND (${formatFilter} = '' OR COALESCE(NULLIF(format, ''), 'Series') = ${formatFilter})
+      AND (${genreFilter} = '' OR POSITION(LOWER('"' || ${genreFilter} || '"') IN LOWER(COALESCE(genres_json, ''))) > 0)
+      AND (CARDINALITY(${excludeList}::text[]) = 0 OR NOT (id = ANY(${excludeList}::text[])))
+      AND (${targetChar} = '' OR POSITION(${targetChar} IN LOWER(COALESCE(cast_json, ''))) > 0)
+      AND (${t0} = '' OR POSITION(${t0} IN LOWER(COALESCE(title, '') || ' ' || COALESCE(original_title, '') || ' ' || COALESCE(romaji_title, '') || ' ' || COALESCE(slug, '') || ' ' || COALESCE(cast_json, ''))) > 0)
+      AND (${t1} = '' OR POSITION(${t1} IN LOWER(COALESCE(title, '') || ' ' || COALESCE(original_title, '') || ' ' || COALESCE(romaji_title, '') || ' ' || COALESCE(slug, '') || ' ' || COALESCE(cast_json, ''))) > 0)
+      AND (${t2} = '' OR POSITION(${t2} IN LOWER(COALESCE(title, '') || ' ' || COALESCE(original_title, '') || ' ' || COALESCE(romaji_title, '') || ' ' || COALESCE(slug, '') || ' ' || COALESCE(cast_json, ''))) > 0)
+      AND (
+        media_type = 'Movie' OR format = 'Movie'
+        OR title !~* ${SUBSEQUENT_SEASON_PG_REGEX}
+      )
+    ORDER BY
+      CASE WHEN ${sort} = 'rating_desc' THEN rating END DESC NULLS LAST,
+      CASE WHEN ${sort} IN ('release_desc', 'year_desc') THEN release_year END DESC NULLS LAST,
+      CASE WHEN ${sort} = 'title_asc' THEN title END ASC,
+      popularity_score DESC NULLS LAST,
+      id ASC
+    LIMIT ${sqlLimit};
+  `;
 
   let filtered = rows.filter(item => !isSubsequentSeasonTitle(item));
-  if (type === 'Movie') {
-    filtered = filtered.filter(i => i.media_type === 'Movie' || i.format === 'Movie');
-  }
-  const activeFormat = animeFormat !== 'All' ? animeFormat : (format !== 'All' ? format : 'All');
-  if (type === 'Anime' && activeFormat !== 'All') {
-    filtered = filtered.filter(i => (i.format || 'Series') === activeFormat);
-  }
-  if (genre && genre !== 'All') {
-    const gLower = genre.toLowerCase();
+  if (genreFilter) {
+    const gLower = genreFilter.toLowerCase();
     filtered = filtered.filter(i => safeJsonParse(i.genres_json, []).some(g => String(g).toLowerCase() === gLower));
-  }
-
-  const excludeSet = new Set(
-    (typeof excludeIds === 'string' ? excludeIds.split(',') : Array.from(excludeIds || []))
-      .map(s => String(s).trim())
-      .filter(Boolean)
-  );
-  if (excludeSet.size > 0) {
-    filtered = filtered.filter(i => !excludeSet.has(i.id));
   }
 
   filtered = filtered.filter(item => {
@@ -1043,10 +1062,6 @@ export async function searchCachedMedia(query, optsOrType = {}) {
     const combined = `${item.title} ${item.original_title || ''} ${item.romaji_title || ''} ${item.slug || ''} ${item.cast_json || ''}`.toLowerCase();
     return tokens.every(token => combined.includes(token));
   });
-
-  const pageNum = Math.max(1, parseInt(page, 10) || 1);
-  const limitNum = Math.max(1, parseInt(limit, 10) || 24);
-  const offset = excludeSet.size > 0 ? 0 : (pageNum - 1) * limitNum;
 
   return filtered.slice(offset, offset + limitNum).map(row => {
     const cast = safeJsonParse(row.cast_json, []);
@@ -1134,49 +1149,53 @@ export async function remapDuplicateCanonicalMedia(primaryId, duplicateId) {
 
 export async function getCachedTrending({ type = 'All', animeFormat = 'All', format = 'All', limit = 24, offset, page = 1, genre = 'All', sort = 'popularity_desc', excludeIds = '' } = {}) {
   const sql = getSql();
+  const typeParam = type || 'All';
   const activeFormat = animeFormat !== 'All' ? animeFormat : (format !== 'All' ? format : 'All');
+  const formatFilter = (typeParam === 'Anime' && activeFormat !== 'All') ? activeFormat : '';
+  const genreFilter = (genre && genre !== 'All') ? genre.trim() : '';
   const limitNum = Math.max(1, parseInt(limit, 10) || 24);
   const pageNum = Math.max(1, parseInt(page, 10) || 1);
-  const offsetNum = offset !== undefined ? offset : (pageNum - 1) * limitNum;
+  const excludeList = (typeof excludeIds === 'string' ? excludeIds.split(',') : Array.from(excludeIds || []))
+    .map(s => String(s).trim())
+    .filter(Boolean);
+  const offsetNum = offset !== undefined
+    ? Math.max(0, parseInt(offset, 10) || 0)
+    : (excludeList.length > 0 ? 0 : (pageNum - 1) * limitNum);
+  const sqlLimit = limitNum + 25;
 
-  // Select lightweight card columns only (skipping giant related_json, sources_json, studios_json, etc.)
+  // Select lightweight card columns and push all filters + pagination directly into PostgreSQL
   const rows = await sql`
     SELECT id, media_type, format, title, original_title, romaji_title, slug,
            LEFT(synopsis, 280) AS synopsis, release_date, release_year, status,
            rating, popularity_score, poster_url, backdrop_url, genres_json, cast_json,
            total_seasons, total_episodes, next_airing_episode, next_airing_at
     FROM cached_media
+    WHERE (${typeParam} = 'All'
+           OR (${typeParam} = 'Movie' AND (media_type = 'Movie' OR format = 'Movie'))
+           OR (${typeParam} <> 'Movie' AND media_type = ${typeParam}))
+      AND (${formatFilter} = '' OR COALESCE(NULLIF(format, ''), 'Series') = ${formatFilter})
+      AND (${genreFilter} = '' OR POSITION(LOWER('"' || ${genreFilter} || '"') IN LOWER(COALESCE(genres_json, ''))) > 0)
+      AND (CARDINALITY(${excludeList}::text[]) = 0 OR NOT (id = ANY(${excludeList}::text[])))
+      AND (
+        media_type = 'Movie' OR format = 'Movie'
+        OR title !~* ${SUBSEQUENT_SEASON_PG_REGEX}
+      )
     ORDER BY
       CASE WHEN ${sort} = 'rating_desc' THEN rating END DESC NULLS LAST,
       CASE WHEN ${sort} IN ('release_desc', 'year_desc') THEN release_year END DESC NULLS LAST,
       CASE WHEN ${sort} = 'title_asc' THEN title END ASC,
-      popularity_score DESC NULLS LAST
-    LIMIT 250;
+      popularity_score DESC NULLS LAST,
+      id ASC
+    LIMIT ${sqlLimit} OFFSET ${offsetNum};
   `;
 
   let filtered = rows.filter(i => !isSubsequentSeasonTitle(i));
-  if (type !== 'All') {
-    if (type === 'Movie') {
-      filtered = filtered.filter(i => i.media_type === 'Movie' || i.format === 'Movie');
-    } else {
-      filtered = filtered.filter(i => i.media_type === type);
-    }
-  }
-  if (type === 'Anime' && activeFormat !== 'All') {
-    filtered = filtered.filter(i => (i.format || 'Series') === activeFormat);
-  }
-  if (genre !== 'All') {
-    const gLower = genre.toLowerCase();
+  if (genreFilter) {
+    const gLower = genreFilter.toLowerCase();
     filtered = filtered.filter(i => safeJsonParse(i.genres_json, []).some(g => String(g).toLowerCase() === gLower));
   }
 
-  const excludeList = (typeof excludeIds === 'string' ? excludeIds.split(',') : Array.from(excludeIds || [])).map(s => String(s).trim()).filter(Boolean);
-  if (excludeList.length > 0) {
-    const excludeSet = new Set(excludeList);
-    filtered = filtered.filter(i => !excludeSet.has(i.id));
-  }
-
-  return filtered.slice(offsetNum, offsetNum + limitNum).map(row => {
+  return filtered.slice(0, limitNum).map(row => {
     const cast = safeJsonParse(row.cast_json, []);
     const mains = cast.filter(c => c.role === 'MAIN');
     const isMovie = row.format === 'Movie' || row.media_type === 'Movie';
