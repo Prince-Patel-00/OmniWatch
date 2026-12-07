@@ -1,16 +1,41 @@
 import express from 'express';
 import { orchestrator } from '../providers/ProviderOrchestrator.js';
 import { addMediaSource, deleteMediaSource } from '../db.js';
+import { verifyToken } from '../auth.js';
+import { encodeCursor } from '../dbShared.js';
 
 const router = express.Router();
+
+function resolveOptionalUserId(req) {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return '';
+  const payload = verifyToken(authHeader.slice(7).trim());
+  if (!payload) return '';
+  return String(payload.userId || payload.id || '');
+}
 
 // GET /api/global/trending
 router.get('/trending', async (req, res) => {
   try {
-    const { type = 'All', sort = 'popularity_desc', animeFormat = 'All', format = 'All', page = 1, limit = 25, genre = 'All', character = '', excludeIds = '' } = req.query;
+    const {
+      type = 'All',
+      sort = 'popularity_desc',
+      animeFormat = 'All',
+      format = 'All',
+      page = 1,
+      limit = 25,
+      genre = 'All',
+      character = '',
+      excludeIds = '',
+      cursor = '',
+      hideInCatalog = ''
+    } = req.query;
     const pageNum = Math.max(1, parseInt(page, 10) || 1);
     const limitNum = Math.max(1, Math.min(100, parseInt(limit, 10) || 25));
-    
+    const excludeCatalogUserId = (hideInCatalog === 'true' || hideInCatalog === '1')
+      ? resolveOptionalUserId(req)
+      : '';
+
     let items;
     if (character && character.trim()) {
       items = await orchestrator.search('', {
@@ -32,9 +57,16 @@ router.get('/trending', async (req, res) => {
         page: pageNum,
         limit: limitNum,
         genre,
-        excludeIds
+        excludeIds,
+        cursor,
+        excludeCatalogUserId
       });
     }
+
+    const hasMore = items.length >= limitNum;
+    const nextCursor = hasMore && !(character && character.trim()) && items.length > 0
+      ? encodeCursor({ sort, item: items[items.length - 1] })
+      : null;
 
     res.json({
       success: true,
@@ -42,7 +74,8 @@ router.get('/trending', async (req, res) => {
       count: items.length,
       page: pageNum,
       limit: limitNum,
-      hasMore: items.length >= limitNum
+      hasMore,
+      nextCursor
     });
   } catch (err) {
     console.error('Error fetching trending:', err);

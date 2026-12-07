@@ -5,6 +5,8 @@ import { createRequire } from 'node:module';
 import { generateDefaultMirrors, DEFAULT_MIRROR_REGISTRY } from '@omniwatch/shared';
 import * as neonDB from './db_neon.js';
 import { hashPassword, DEFAULT_USER_ID, DEFAULT_USER_EMAIL } from './auth.js';
+import { decodeCursor, parseExcludeIds, safeJsonParse, isSubsequentSeasonTitle, hydrateSummaryRow } from './dbShared.js';
+export { isSubsequentSeasonTitle };
 
 const require = createRequire(import.meta.url);
 
@@ -27,15 +29,6 @@ const SQLITE_MIRROR_CACHE_TTL_MS = 60 * 1000;
 
 function invalidateSqliteMirrorCache() {
   sqliteMirrorCache = { data: null, expiresAt: 0 };
-}
-
-function safeJsonParse(raw, fallback = []) {
-  if (!raw) return fallback;
-  try {
-    return JSON.parse(raw);
-  } catch (e) {
-    return fallback;
-  }
 }
 
 function getDatabaseSync() {
@@ -751,44 +744,18 @@ function hydrateCanonicalSummaryBatch(db, rows) {
   }
 
   return rows.map(row => {
-    const isMovie = row.format === 'Movie' || row.media_type === 'Movie';
-    const format = row.format || (isMovie ? 'Movie' : 'Series');
+    const base = hydrateSummaryRow(row);
     const cast = safeJsonParse(row.cast_json, []);
-    const mains = cast.filter(c => c.role === 'MAIN');
     return {
-      id: row.id,
-      mediaType: row.media_type,
-      format,
-      isMovie,
-      title: row.title,
-      originalTitle: row.original_title,
-      romajiTitle: row.romaji_title,
-      slug: row.slug,
-      synopsis: row.synopsis,
-      releaseDate: row.release_date,
-      releaseYear: row.release_year,
+      ...base,
       runtimeMinutes: row.runtime_minutes,
-      status: row.status,
-      rating: row.rating,
       voteCount: row.vote_count,
-      popularityScore: row.popularity_score,
-      posterUrl: row.poster_url,
-      backdropUrl: row.backdrop_url,
       bannerUrl: row.banner_url,
-      genres: safeJsonParse(row.genres_json, []),
       studios: safeJsonParse(row.studios_json, []),
       networks: safeJsonParse(row.networks_json, []),
-      cast: cast.slice(0, 6),
-      mainCharacters: (mains.length > 0 ? mains : cast).slice(0, 4).map(c => ({
-        name: c.character,
-        image: c.characterImage || c.actorImage || null,
-        role: c.role || 'MAIN',
-        actor: c.actor || null
-      })),
-      totalSeasons: isMovie ? null : (row.total_seasons || 1),
+      cast: Array.isArray(cast) ? cast.slice(0, 6) : [],
+      totalSeasons: base.isMovie ? null : (row.total_seasons || 1),
       totalEpisodes: row.total_episodes || null,
-      nextAiringEpisode: row.next_airing_episode,
-      nextAiringAt: row.next_airing_at,
       providerMappings: mappingsById.get(row.id) || []
     };
   });
@@ -1018,13 +985,6 @@ export function deleteMediaSource(canonicalId, sourceId) {
   return getCanonicalMedia(canonicalId);
 }
 
-export function isSubsequentSeasonTitle(item) {
-  if (!item || !item.title) return false;
-  if (item.isMovie || item.format === 'Movie' || item.mediaType === 'Movie') return false;
-  const pattern = /\b(?:Season\s+([2-9]|\d{2,})|[2-9]\d*(?:nd|rd|th)\s+Season|Final\s+Season|Season\s+Final|Cour\s+([2-9]|\d{2,}))\b/i;
-  return pattern.test(item.title);
-}
-
 export function updateMediaTotalSeasons(canonicalId, totalSeasons) {
   if (isNeon()) return neonDB.updateMediaTotalSeasons(canonicalId, totalSeasons);
   if (!canonicalId || !totalSeasons) return;
@@ -1166,14 +1126,18 @@ export function remapDuplicateCanonicalMedia(primaryId, duplicateId) {
 
 export function getCachedTrending(type = 'All', limit = 24, opts = {}) {
   if (isNeon()) return neonDB.getCachedTrending({ type, limit, ...opts });
-  const { animeFormat = 'All', format = 'All', page = 1, genre = 'All', sort = 'popularity_desc' } = opts;
+  const { animeFormat = 'All', format = 'All', page = 1, genre = 'All', sort = 'popularity_desc', cursor = '', excludeCatalogUserId = '' } = opts;
   const db = getDB();
   let sql = 'SELECT * FROM cached_media WHERE 1=1';
   const params = [];
 
   if (type && type !== 'All') {
-    sql += ' AND media_type = ?';
-    params.push(type);
+    if (type === 'Movie') {
+      sql += " AND (media_type = 'Movie' OR format = 'Movie')";
+    } else {
+      sql += ' AND media_type = ?';
+      params.push(type);
+    }
   }
 
   const activeFormat = animeFormat !== 'All' ? animeFormat : (format !== 'All' ? format : 'All');
@@ -1187,35 +1151,63 @@ export function getCachedTrending(type = 'All', limit = 24, opts = {}) {
     params.push(`%"${genre.toLowerCase()}"%`);
   }
 
-  const excludeList = (typeof opts.excludeIds === 'string' ? opts.excludeIds.split(',') : Array.from(opts.excludeIds || [])).map(s => String(s).trim()).filter(Boolean);
+  const excludeList = parseExcludeIds(opts.excludeIds);
   if (excludeList.length > 0) {
     const placeholders = excludeList.map(() => '?').join(',');
     sql += ` AND id NOT IN (${placeholders})`;
     params.push(...excludeList);
   }
 
+  if (excludeCatalogUserId) {
+    sql += ' AND NOT EXISTS (SELECT 1 FROM catalog_items c WHERE c.user_id = ? AND c.canonical_id = cached_media.id)';
+    params.push(String(excludeCatalogUserId));
+  }
+
+  const cursorObj = decodeCursor(cursor, sort);
+  if (cursorObj) {
+    if (cursorObj.sort === 'rating_desc') {
+      const v = cursorObj.v !== null && Number.isFinite(Number(cursorObj.v)) ? Number(cursorObj.v) : -1;
+      sql += ' AND (COALESCE(rating, -1) < ? OR (COALESCE(rating, -1) = ? AND id > ?))';
+      params.push(v, v, cursorObj.id);
+    } else if (cursorObj.sort === 'release_desc') {
+      const v = cursorObj.v !== null && Number.isFinite(Number(cursorObj.v)) ? Math.trunc(Number(cursorObj.v)) : -1;
+      sql += ' AND (COALESCE(release_year, -1) < ? OR (COALESCE(release_year, -1) = ? AND id > ?))';
+      params.push(v, v, cursorObj.id);
+    } else if (cursorObj.sort === 'title_asc') {
+      const v = String(cursorObj.v ?? '');
+      sql += ' AND (title > ? OR (title = ? AND id > ?))';
+      params.push(v, v, cursorObj.id);
+    } else {
+      const v = cursorObj.v !== null && Number.isFinite(Number(cursorObj.v)) ? Number(cursorObj.v) : -1;
+      sql += ' AND (COALESCE(popularity_score, -1) < ? OR (COALESCE(popularity_score, -1) = ? AND id > ?))';
+      params.push(v, v, cursorObj.id);
+    }
+  }
+
   switch (sort) {
     case 'rating_desc':
-      sql += ' ORDER BY rating DESC NULLS LAST, popularity_score DESC, id ASC';
+      sql += ' ORDER BY rating DESC NULLS LAST, id ASC';
       break;
     case 'release_desc':
     case 'year_desc':
-      sql += ' ORDER BY release_year DESC NULLS LAST, release_date DESC NULLS LAST, id ASC';
+      sql += ' ORDER BY release_year DESC NULLS LAST, id ASC';
       break;
     case 'title_asc':
       sql += ' ORDER BY title ASC, id ASC';
       break;
     case 'popularity_desc':
     default:
-      sql += ' ORDER BY popularity_score DESC, rating DESC, id ASC';
+      sql += ' ORDER BY popularity_score DESC NULLS LAST, id ASC';
       break;
   }
 
   const pageNum = Math.max(1, parseInt(page, 10) || 1);
   const limitNum = Math.max(1, parseInt(limit, 10) || 24);
-  const offset = opts.offset !== undefined
-    ? Math.max(0, parseInt(opts.offset, 10) || 0)
-    : (excludeList.length > 0 ? 0 : (pageNum - 1) * limitNum);
+  const offset = cursorObj
+    ? 0
+    : (opts.offset !== undefined
+      ? Math.max(0, parseInt(opts.offset, 10) || 0)
+      : (excludeList.length > 0 ? 0 : (pageNum - 1) * limitNum));
   sql += ' LIMIT ? OFFSET ?';
   params.push(limitNum, offset);
 

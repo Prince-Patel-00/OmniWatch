@@ -77,6 +77,7 @@ export default function App() {
   // Request counter to ensure stale async responses never overwrite active view
   const activeRequestIdRef = useRef(0);
   const seenPagesRef = useRef(new Map());
+  const cursorMapRef = useRef(new Map());
 
   // Modals & Popups
   const [selectedMedia, setSelectedMedia] = useState(null);
@@ -112,6 +113,7 @@ export default function App() {
     setCatalogTotalCount(null);
     setStats(null);
     seenPagesRef.current.clear();
+    cursorMapRef.current.clear();
     setCurrentView('global');
     showToast('Signed out of personal catalog', 'info');
   };
@@ -284,7 +286,21 @@ export default function App() {
         } else if (globalTab === 'for_you') {
           res = await getCatalogRecommendations();
         } else {
-          res = await getTrendingMedia(activeType, globalSort, activeAnimeFormat, currentPage, pageSize, activeGenre, '', excludeIdsParam);
+          const activeCursor = currentPage > 1 ? (cursorMapRef.current.get(currentPage) || '') : '';
+          const effectiveExclude = activeCursor ? '' : excludeIdsParam;
+          const shouldHideServer = Boolean(hideInCatalog && getStoredToken());
+          res = await getTrendingMedia(
+            activeType,
+            globalSort,
+            activeAnimeFormat,
+            currentPage,
+            pageSize,
+            activeGenre,
+            '',
+            effectiveExclude,
+            activeCursor,
+            shouldHideServer
+          );
         }
 
         // Guard against race conditions: ignore if newer request initiated or view switched
@@ -295,6 +311,9 @@ export default function App() {
           setGlobalMediaList(res.data || []);
           setHasMore(Boolean(res.hasMore));
           seenPagesRef.current.set(currentPage, (res.data || []).map((m) => m.id || m.canonicalId).filter(Boolean));
+          if (res.nextCursor) {
+            cursorMapRef.current.set(currentPage + 1, res.nextCursor);
+          }
         }
       }
     } catch (err) {
@@ -307,13 +326,14 @@ export default function App() {
         setLoading(false);
       }
     }
-  }, [currentView, globalTab, debouncedSearch, activeCharacter, searchMode, activeType, animeSubTab, activeStatus, activeGenre, activeSort, favoriteOnly, currentPage, pageSize]);
+  }, [currentView, globalTab, debouncedSearch, activeCharacter, searchMode, activeType, animeSubTab, activeStatus, activeGenre, activeSort, favoriteOnly, hideInCatalog, currentPage, pageSize]);
 
   // Reset page when search or filters change
   useEffect(() => {
     seenPagesRef.current.clear();
+    cursorMapRef.current.clear();
     setCurrentPage(1);
-  }, [currentView, globalTab, debouncedSearch, activeCharacter, searchMode, activeType, animeSubTab, activeStatus, activeGenre, activeSort, favoriteOnly, pageSize]);
+  }, [currentView, globalTab, debouncedSearch, activeCharacter, searchMode, activeType, animeSubTab, activeStatus, activeGenre, activeSort, favoriteOnly, hideInCatalog, pageSize]);
 
   useEffect(() => {
     loadContent();

@@ -370,6 +370,49 @@ export class ProviderOrchestrator {
     });
   }
 
+  clearResponseCache() {
+    this._responseCache.clear();
+  }
+
+  /**
+   * Warm trending feeds across core categories so cold requests hit DB/memory cache quickly
+   */
+  async warmTrendingCache({ types = ['All', 'Anime', 'Movie', 'Series'], limit = 25, forceUpstream = false } = {}) {
+    const startedAt = Date.now();
+    if (forceUpstream) {
+      this.clearResponseCache();
+      const pulls = await Promise.allSettled([
+        this.anilist.getTrending({ page: 1, perPage: Math.max(limit, 30) }),
+        this.tvmaze.getTrending({ page: 1, limit: Math.max(limit, 30) }),
+        ...(this.tmdb.isAvailable() ? [this.tmdb.getTrending({ type: 'All', page: 1, timeWindow: 'week' })] : [])
+      ]);
+      const raw = [];
+      for (const p of pulls) {
+        if (p.status === 'fulfilled' && Array.isArray(p.value)) raw.push(...p.value);
+      }
+      if (raw.length > 0) {
+        try {
+          await saveCanonicalMediaBatch(this.deduplicateEntities(raw));
+        } catch (e) {}
+      }
+    }
+
+    const warmed = [];
+    await Promise.allSettled(
+      types.map(async (type) => {
+        const t0 = Date.now();
+        const items = await this.getTrending({ type, limit, page: 1, sort: 'popularity_desc' });
+        warmed.push({ type, count: items.length, ms: Date.now() - t0 });
+      })
+    );
+
+    return {
+      forceUpstream,
+      totalMs: Date.now() - startedAt,
+      warmed
+    };
+  }
+
   getProviderStatus() {
     return {
       anilist: { active: true, authRequired: false, free: true },
@@ -776,25 +819,39 @@ export class ProviderOrchestrator {
   /**
    * Get trending titles across active providers with movie support
    */
-  async getTrending({ type = 'All', sort = 'popularity_desc', animeFormat = 'All', format = 'All', page = 1, limit = 24, genre = 'All', excludeIds = '' } = {}) {
+  async getTrending({
+    type = 'All',
+    sort = 'popularity_desc',
+    animeFormat = 'All',
+    format = 'All',
+    page = 1,
+    limit = 24,
+    genre = 'All',
+    excludeIds = '',
+    cursor = '',
+    excludeCatalogUserId = ''
+  } = {}) {
     const activeAnimeFormat = animeFormat !== 'All' ? animeFormat : (format !== 'All' ? format : 'All');
     const pageNum = Math.max(1, parseInt(page, 10) || 1);
     const limitNum = Math.max(1, parseInt(limit, 10) || 24);
-    const cacheKey = `trending:${type}:${sort}:${activeAnimeFormat}:${pageNum}:${limitNum}:${genre}:${excludeIds}`;
+    const cacheKey = `trending:${type}:${sort}:${activeAnimeFormat}:${pageNum}:${limitNum}:${genre}:${excludeIds}:${cursor}:${excludeCatalogUserId}`;
     const memCached = this._getCachedResponse(cacheKey);
     if (memCached) return memCached;
 
     const hasExcludes = Boolean(excludeIds && String(excludeIds).trim());
-    const offsetNum = hasExcludes ? 0 : (pageNum - 1) * limitNum;
+    const hasCursor = Boolean(cursor && String(cursor).trim());
+    const offsetNum = (hasExcludes || hasCursor) ? 0 : (pageNum - 1) * limitNum;
 
     // Single DB query: if cache already has enough items for this page, slice directly without a 2nd DB call
     const cachedBefore = await getCachedTrending(type, limitNum + 15, {
       animeFormat: activeAnimeFormat,
-      page: hasExcludes ? 1 : pageNum,
+      page: (hasExcludes || hasCursor) ? 1 : pageNum,
       offset: offsetNum,
       genre,
       sort,
-      excludeIds
+      excludeIds,
+      cursor,
+      excludeCatalogUserId
     });
     const dedupedBefore = this.deduplicateEntities(cachedBefore);
     if (dedupedBefore.length >= limitNum) {
@@ -844,11 +901,13 @@ export class ProviderOrchestrator {
     // Use canonical cache with strict non-overlapping LIMIT ? OFFSET ?
     const cached = await getCachedTrending(type, limitNum + 15, {
       animeFormat: activeAnimeFormat,
-      page: hasExcludes ? 1 : pageNum,
+      page: (hasExcludes || hasCursor) ? 1 : pageNum,
       offset: offsetNum,
       genre,
       sort,
-      excludeIds
+      excludeIds,
+      cursor,
+      excludeCatalogUserId
     });
     const dedupedAfter = this.deduplicateEntities(cached);
     if (dedupedAfter.length >= limitNum) {

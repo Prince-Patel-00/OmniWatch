@@ -1,6 +1,8 @@
 import { neon } from '@neondatabase/serverless';
 import { generateDefaultMirrors, DEFAULT_MIRROR_REGISTRY, normalizeTitle } from '@omniwatch/shared';
 import { hashPassword, DEFAULT_USER_ID, DEFAULT_USER_EMAIL } from './auth.js';
+import { decodeCursor, parseExcludeIds, hydrateSummaryRow, safeJsonParse, isSubsequentSeasonTitle, SUBSEQUENT_SEASON_PG_REGEX } from './dbShared.js';
+export { isSubsequentSeasonTitle };
 
 let sqlClient = null;
 let schemaInitialized = false;
@@ -335,15 +337,6 @@ export async function initDB() {
     return await schemaInitPromise;
   } finally {
     schemaInitPromise = null;
-  }
-}
-
-function safeJsonParse(raw, fallback = []) {
-  if (!raw) return fallback;
-  try {
-    return JSON.parse(raw);
-  } catch (e) {
-    return fallback;
   }
 }
 
@@ -962,14 +955,6 @@ export async function deleteMediaSource(canonicalId, sourceId) {
   await sql`DELETE FROM user_sources WHERE canonical_id = ${canonicalId} AND id = ${sourceId};`;
   return getCanonicalMedia(canonicalId);
 }
-export function isSubsequentSeasonTitle(item) {
-  if (!item || !item.title) return false;
-  if (item.isMovie || item.format === 'Movie' || item.mediaType === 'Movie') return false;
-  const pattern = /\b(?:Season\s+([2-9]|\d{2,})|[2-9]\d*(?:nd|rd|th)\s+Season|Final\s+Season|Season\s+Final|Cour\s+([2-9]|\d{2,}))\b/i;
-  return pattern.test(item.title);
-}
-
-const SUBSEQUENT_SEASON_PG_REGEX = '\\y(?:Season\\s+(?:[2-9]|\\d{2,})|[2-9]\\d*(?:nd|rd|th)\\s+Season|Final\\s+Season|Season\\s+Final|Cour\\s+(?:[2-9]|\\d{2,}))\\y';
 
 export async function searchCachedMedia(query, optsOrType = {}) {
   const opts = typeof optsOrType === 'string' ? { type: optsOrType } : (optsOrType || {});
@@ -1040,7 +1025,7 @@ export async function searchCachedMedia(query, optsOrType = {}) {
       CASE WHEN ${sort} = 'rating_desc' THEN rating END DESC NULLS LAST,
       CASE WHEN ${sort} IN ('release_desc', 'year_desc') THEN release_year END DESC NULLS LAST,
       CASE WHEN ${sort} = 'title_asc' THEN title END ASC,
-      popularity_score DESC NULLS LAST,
+      CASE WHEN ${sort} NOT IN ('rating_desc', 'release_desc', 'year_desc', 'title_asc') THEN popularity_score END DESC NULLS LAST,
       id ASC
     LIMIT ${sqlLimit};
   `;
@@ -1147,23 +1132,48 @@ export async function remapDuplicateCanonicalMedia(primaryId, duplicateId) {
   }
 }
 
-export async function getCachedTrending({ type = 'All', animeFormat = 'All', format = 'All', limit = 24, offset, page = 1, genre = 'All', sort = 'popularity_desc', excludeIds = '' } = {}) {
+export async function getCachedTrending({
+  type = 'All',
+  animeFormat = 'All',
+  format = 'All',
+  limit = 24,
+  offset,
+  page = 1,
+  genre = 'All',
+  sort = 'popularity_desc',
+  excludeIds = '',
+  cursor = '',
+  excludeCatalogUserId = ''
+} = {}) {
   const sql = getSql();
   const typeParam = type || 'All';
   const activeFormat = animeFormat !== 'All' ? animeFormat : (format !== 'All' ? format : 'All');
   const formatFilter = (typeParam === 'Anime' && activeFormat !== 'All') ? activeFormat : '';
   const genreFilter = (genre && genre !== 'All') ? genre.trim() : '';
+  const catalogExcludeUser = excludeCatalogUserId ? String(excludeCatalogUserId).trim() : '';
   const limitNum = Math.max(1, parseInt(limit, 10) || 24);
   const pageNum = Math.max(1, parseInt(page, 10) || 1);
-  const excludeList = (typeof excludeIds === 'string' ? excludeIds.split(',') : Array.from(excludeIds || []))
-    .map(s => String(s).trim())
-    .filter(Boolean);
-  const offsetNum = offset !== undefined
-    ? Math.max(0, parseInt(offset, 10) || 0)
-    : (excludeList.length > 0 ? 0 : (pageNum - 1) * limitNum);
+  const excludeList = parseExcludeIds(excludeIds);
+  const cursorObj = decodeCursor(cursor, sort);
+  const hasCursor = Boolean(cursorObj);
+  const cursorSort = cursorObj ? cursorObj.sort : '';
+  const cursorId = cursorObj ? cursorObj.id : '';
+  const cursorNum = cursorObj && (cursorSort === 'popularity_desc' || cursorSort === 'rating_desc') && cursorObj.v !== null && Number.isFinite(Number(cursorObj.v))
+    ? Number(cursorObj.v)
+    : null;
+  const cursorInt = cursorObj && cursorSort === 'release_desc' && cursorObj.v !== null && Number.isFinite(Number(cursorObj.v))
+    ? Math.trunc(Number(cursorObj.v))
+    : null;
+  const cursorText = cursorObj && cursorSort === 'title_asc' ? String(cursorObj.v ?? '') : '';
+
+  const offsetNum = hasCursor
+    ? 0
+    : (offset !== undefined
+      ? Math.max(0, parseInt(offset, 10) || 0)
+      : (excludeList.length > 0 ? 0 : (pageNum - 1) * limitNum));
   const sqlLimit = limitNum + 25;
 
-  // Select lightweight card columns and push all filters + pagination directly into PostgreSQL
+  // Select lightweight card columns and push all filters + keyset/offset pagination directly into PostgreSQL
   const rows = await sql`
     SELECT id, media_type, format, title, original_title, romaji_title, slug,
            LEFT(synopsis, 280) AS synopsis, release_date, release_year, status,
@@ -1176,15 +1186,37 @@ export async function getCachedTrending({ type = 'All', animeFormat = 'All', for
       AND (${formatFilter} = '' OR COALESCE(NULLIF(format, ''), 'Series') = ${formatFilter})
       AND (${genreFilter} = '' OR POSITION(LOWER('"' || ${genreFilter} || '"') IN LOWER(COALESCE(genres_json, ''))) > 0)
       AND (CARDINALITY(${excludeList}::text[]) = 0 OR NOT (id = ANY(${excludeList}::text[])))
+      AND (${catalogExcludeUser} = '' OR NOT EXISTS (
+        SELECT 1 FROM catalog_items c
+        WHERE c.user_id = ${catalogExcludeUser} AND c.canonical_id = cached_media.id
+      ))
       AND (
         media_type = 'Movie' OR format = 'Movie'
         OR title !~* ${SUBSEQUENT_SEASON_PG_REGEX}
       )
+      AND (NOT ${hasCursor} OR (
+        (${cursorSort} = 'rating_desc' AND (
+          (COALESCE(rating, -1::double precision) < COALESCE(${cursorNum}::double precision, -1::double precision))
+          OR (COALESCE(rating, -1::double precision) = COALESCE(${cursorNum}::double precision, -1::double precision) AND id > ${cursorId})
+        ))
+        OR (${cursorSort} = 'release_desc' AND (
+          (COALESCE(release_year, -1) < COALESCE(${cursorInt}, -1))
+          OR (COALESCE(release_year, -1) = COALESCE(${cursorInt}, -1) AND id > ${cursorId})
+        ))
+        OR (${cursorSort} = 'title_asc' AND (
+          (title > ${cursorText})
+          OR (title = ${cursorText} AND id > ${cursorId})
+        ))
+        OR (${cursorSort} = 'popularity_desc' AND (
+          (COALESCE(popularity_score, -1::double precision) < COALESCE(${cursorNum}::double precision, -1::double precision))
+          OR (COALESCE(popularity_score, -1::double precision) = COALESCE(${cursorNum}::double precision, -1::double precision) AND id > ${cursorId})
+        ))
+      ))
     ORDER BY
       CASE WHEN ${sort} = 'rating_desc' THEN rating END DESC NULLS LAST,
       CASE WHEN ${sort} IN ('release_desc', 'year_desc') THEN release_year END DESC NULLS LAST,
       CASE WHEN ${sort} = 'title_asc' THEN title END ASC,
-      popularity_score DESC NULLS LAST,
+      CASE WHEN ${sort} NOT IN ('rating_desc', 'release_desc', 'year_desc', 'title_asc') THEN popularity_score END DESC NULLS LAST,
       id ASC
     LIMIT ${sqlLimit} OFFSET ${offsetNum};
   `;
@@ -1195,41 +1227,7 @@ export async function getCachedTrending({ type = 'All', animeFormat = 'All', for
     filtered = filtered.filter(i => safeJsonParse(i.genres_json, []).some(g => String(g).toLowerCase() === gLower));
   }
 
-  return filtered.slice(0, limitNum).map(row => {
-    const cast = safeJsonParse(row.cast_json, []);
-    const mains = cast.filter(c => c.role === 'MAIN');
-    const isMovie = row.format === 'Movie' || row.media_type === 'Movie';
-    return {
-      id: row.id,
-      mediaType: row.media_type,
-      format: row.format || (isMovie ? 'Movie' : 'Series'),
-      isMovie,
-      title: row.title,
-      originalTitle: row.original_title,
-      romajiTitle: row.romaji_title,
-      slug: row.slug,
-      synopsis: row.synopsis,
-      releaseDate: row.release_date,
-      releaseYear: row.release_year,
-      status: row.status,
-      rating: row.rating,
-      popularityScore: row.popularity_score,
-      posterUrl: row.poster_url,
-      backdropUrl: row.backdrop_url,
-      totalSeasons: isMovie ? null : row.total_seasons,
-      totalEpisodes: row.total_episodes,
-      nextAiringEpisode: row.next_airing_episode,
-      nextAiringAt: row.next_airing_at,
-      genres: safeJsonParse(row.genres_json, []),
-      cast: cast.slice(0, 4),
-      mainCharacters: (mains.length > 0 ? mains : cast).slice(0, 4).map(c => ({
-        name: c.character,
-        image: c.characterImage || c.actorImage || null,
-        role: c.role || 'MAIN',
-        actor: c.actor || null
-      }))
-    };
-  });
+  return filtered.slice(0, limitNum).map(hydrateSummaryRow);
 }
 
 export async function getCatalogItems(filters = {}) {

@@ -26,6 +26,7 @@ import globalRoutes from './routes/globalRoutes.js';
 import catalogRoutes from './routes/catalogRoutes.js';
 import systemRoutes from './routes/systemRoutes.js';
 import mirrorRoutes from './routes/mirrorRoutes.js';
+import cacheRoutes from './routes/cacheRoutes.js';
 
 const app = express();
 
@@ -78,6 +79,7 @@ app.use('/api/global', globalRoutes);
 app.use('/api/catalog', catalogRoutes);
 app.use('/api/system', systemRoutes);
 app.use('/api/mirrors', mirrorRoutes);
+app.use('/api/cache', cacheRoutes);
 
 // Health check
 app.get('/api/health', async (req, res) => {

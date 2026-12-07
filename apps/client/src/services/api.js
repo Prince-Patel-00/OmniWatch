@@ -134,7 +134,18 @@ export async function logout() {
 // Global Discovery API
 // -------------------------------------------------------------
 
-export async function getTrendingMedia(type = 'All', sort = 'popularity_desc', animeFormat = 'All', page = 1, limit = 24, genre = 'All', character = '', excludeIds = '') {
+export async function getTrendingMedia(
+  type = 'All',
+  sort = 'popularity_desc',
+  animeFormat = 'All',
+  page = 1,
+  limit = 24,
+  genre = 'All',
+  character = '',
+  excludeIds = '',
+  cursor = '',
+  hideInCatalog = false
+) {
   const q = new URLSearchParams();
   if (type && type !== 'All') q.set('type', type);
   if (sort) q.set('sort', sort);
@@ -143,8 +154,18 @@ export async function getTrendingMedia(type = 'All', sort = 'popularity_desc', a
   if (character && character.trim()) q.set('character', character.trim());
   if (page) q.set('page', page);
   if (limit) q.set('limit', limit);
-  if (excludeIds) q.set('excludeIds', excludeIds);
-  const res = await fetch(`${BASE_GLOBAL}/trending?${q.toString()}`);
+  if (cursor) {
+    q.set('cursor', cursor);
+  } else if (excludeIds) {
+    q.set('excludeIds', excludeIds);
+  }
+  const headers = {};
+  if (hideInCatalog) {
+    q.set('hideInCatalog', 'true');
+    const token = getStoredToken();
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+  }
+  const res = await fetch(`${BASE_GLOBAL}/trending?${q.toString()}`, { headers });
   if (!res.ok) throw new Error(`Failed to fetch trending media: ${res.statusText}`);
   return res.json();
 }
