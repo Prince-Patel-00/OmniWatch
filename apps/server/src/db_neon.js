@@ -42,7 +42,7 @@ export async function initDB() {
           to_regclass('public.mirror_sources')::text AS ms,
           to_regclass('public.user_sources')::text AS us,
           to_regclass('public.users')::text AS usr,
-          to_regclass('public.idx_cached_media_pop_keyset')::text AS kidx,
+          to_regclass('public.idx_cached_media_balanced_pop_v3')::text AS kidx,
           (SELECT COUNT(*)::int FROM mirror_sources) AS mirror_count
       `;
       if (check?.[0]?.ms && check?.[0]?.us && check?.[0]?.usr && check?.[0]?.kidx && check[0].mirror_count >= DEFAULT_MIRROR_REGISTRY.length) {
@@ -107,6 +107,7 @@ export async function initDB() {
   await sql`CREATE INDEX IF NOT EXISTS idx_cached_media_title ON cached_media(title);`;
   await sql`CREATE INDEX IF NOT EXISTS idx_cached_media_popularity ON cached_media(popularity_score);`;
   await sql`CREATE INDEX IF NOT EXISTS idx_cached_media_pop_keyset ON cached_media((COALESCE(popularity_score, -1::double precision)) DESC, id ASC);`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_cached_media_balanced_pop_v3 ON cached_media((CASE WHEN popularity_score IS NULL THEN -1::double precision WHEN media_type = 'Anime' THEN popularity_score / 1500.0 WHEN media_type = 'Movie' THEN popularity_score * 2.2 WHEN media_type = 'Series' THEN popularity_score * 1.4 ELSE popularity_score END) DESC, id ASC);`;
   await sql`CREATE INDEX IF NOT EXISTS idx_cached_media_rating_keyset ON cached_media((COALESCE(rating, -1::double precision)) DESC, id ASC);`;
   await sql`CREATE INDEX IF NOT EXISTS idx_cached_media_year_keyset ON cached_media((COALESCE(release_year, -1)) DESC, id ASC);`;
   await sql`CREATE INDEX IF NOT EXISTS idx_cached_media_lower_title ON cached_media(LOWER(title) ASC, id ASC);`;
@@ -1027,9 +1028,7 @@ export async function searchCachedMedia(query, optsOrType = {}) {
            rating, popularity_score, poster_url, backdrop_url, genres_json, cast_json,
            total_seasons, total_episodes, next_airing_episode, next_airing_at
     FROM cached_media
-    WHERE (${typeParam} = 'All'
-           OR (${typeParam} = 'Movie' AND (media_type = 'Movie' OR format = 'Movie'))
-           OR (${typeParam} <> 'Movie' AND media_type = ${typeParam}))
+    WHERE (${typeParam} = 'All' OR media_type = ${typeParam})
       AND (${formatFilter} = '' OR COALESCE(NULLIF(format, ''), 'Series') = ${formatFilter})
       AND (${genreFilter} = '' OR POSITION(LOWER('"' || ${genreFilter} || '"') IN LOWER(COALESCE(genres_json, ''))) > 0)
       AND (CARDINALITY(${excludeList}::text[]) = 0 OR NOT (id = ANY(${excludeList}::text[])))
@@ -1059,15 +1058,15 @@ export async function searchCachedMedia(query, optsOrType = {}) {
           OR (title = ${cursorText} AND id > ${cursorId})
         ))
         OR (${cursorSort} = 'popularity_desc' AND (
-          (COALESCE(popularity_score, -1::double precision) < COALESCE(${cursorNum}::double precision, -1::double precision))
-          OR (COALESCE(popularity_score, -1::double precision) = COALESCE(${cursorNum}::double precision, -1::double precision) AND id > ${cursorId})
+          ((CASE WHEN popularity_score IS NULL THEN -1::double precision WHEN media_type = 'Anime' THEN popularity_score / 1500.0 WHEN media_type = 'Movie' THEN popularity_score * 2.2 WHEN media_type = 'Series' THEN popularity_score * 1.4 ELSE popularity_score END) < COALESCE(${cursorNum}::double precision, -1::double precision))
+          OR ((CASE WHEN popularity_score IS NULL THEN -1::double precision WHEN media_type = 'Anime' THEN popularity_score / 1500.0 WHEN media_type = 'Movie' THEN popularity_score * 2.2 WHEN media_type = 'Series' THEN popularity_score * 1.4 ELSE popularity_score END) = COALESCE(${cursorNum}::double precision, -1::double precision) AND id > ${cursorId})
         ))
       ))
     ORDER BY
       CASE WHEN ${sort} = 'rating_desc' THEN rating END DESC NULLS LAST,
       CASE WHEN ${sort} IN ('release_desc', 'year_desc') THEN release_year END DESC NULLS LAST,
       CASE WHEN ${sort} = 'title_asc' THEN title END ASC,
-      CASE WHEN ${sort} NOT IN ('rating_desc', 'release_desc', 'year_desc', 'title_asc') THEN popularity_score END DESC NULLS LAST,
+      CASE WHEN ${sort} NOT IN ('rating_desc', 'release_desc', 'year_desc', 'title_asc') THEN (CASE WHEN popularity_score IS NULL THEN -1::double precision WHEN media_type = 'Anime' THEN popularity_score / 1500.0 WHEN media_type = 'Movie' THEN popularity_score * 2.2 WHEN media_type = 'Series' THEN popularity_score * 1.4 ELSE popularity_score END) END DESC NULLS LAST,
       id ASC
     LIMIT ${sqlLimit};
   `;
@@ -1222,9 +1221,7 @@ export async function getCachedTrending({
            rating, popularity_score, poster_url, backdrop_url, genres_json, cast_json,
            total_seasons, total_episodes, next_airing_episode, next_airing_at
     FROM cached_media
-    WHERE (${typeParam} = 'All'
-           OR (${typeParam} = 'Movie' AND (media_type = 'Movie' OR format = 'Movie'))
-           OR (${typeParam} <> 'Movie' AND media_type = ${typeParam}))
+    WHERE (${typeParam} = 'All' OR media_type = ${typeParam})
       AND (${formatFilter} = '' OR COALESCE(NULLIF(format, ''), 'Series') = ${formatFilter})
       AND (${genreFilter} = '' OR POSITION(LOWER('"' || ${genreFilter} || '"') IN LOWER(COALESCE(genres_json, ''))) > 0)
       AND (CARDINALITY(${excludeList}::text[]) = 0 OR NOT (id = ANY(${excludeList}::text[])))
@@ -1250,15 +1247,15 @@ export async function getCachedTrending({
           OR (title = ${cursorText} AND id > ${cursorId})
         ))
         OR (${cursorSort} = 'popularity_desc' AND (
-          (COALESCE(popularity_score, -1::double precision) < COALESCE(${cursorNum}::double precision, -1::double precision))
-          OR (COALESCE(popularity_score, -1::double precision) = COALESCE(${cursorNum}::double precision, -1::double precision) AND id > ${cursorId})
+          ((CASE WHEN popularity_score IS NULL THEN -1::double precision WHEN media_type = 'Anime' THEN popularity_score / 1500.0 WHEN media_type = 'Movie' THEN popularity_score * 2.2 WHEN media_type = 'Series' THEN popularity_score * 1.4 ELSE popularity_score END) < COALESCE(${cursorNum}::double precision, -1::double precision))
+          OR ((CASE WHEN popularity_score IS NULL THEN -1::double precision WHEN media_type = 'Anime' THEN popularity_score / 1500.0 WHEN media_type = 'Movie' THEN popularity_score * 2.2 WHEN media_type = 'Series' THEN popularity_score * 1.4 ELSE popularity_score END) = COALESCE(${cursorNum}::double precision, -1::double precision) AND id > ${cursorId})
         ))
       ))
     ORDER BY
       CASE WHEN ${sort} = 'rating_desc' THEN rating END DESC NULLS LAST,
       CASE WHEN ${sort} IN ('release_desc', 'year_desc') THEN release_year END DESC NULLS LAST,
       CASE WHEN ${sort} = 'title_asc' THEN title END ASC,
-      CASE WHEN ${sort} NOT IN ('rating_desc', 'release_desc', 'year_desc', 'title_asc') THEN popularity_score END DESC NULLS LAST,
+      CASE WHEN ${sort} NOT IN ('rating_desc', 'release_desc', 'year_desc', 'title_asc') THEN (CASE WHEN popularity_score IS NULL THEN -1::double precision WHEN media_type = 'Anime' THEN popularity_score / 1500.0 WHEN media_type = 'Movie' THEN popularity_score * 2.2 WHEN media_type = 'Series' THEN popularity_score * 1.4 ELSE popularity_score END) END DESC NULLS LAST,
       id ASC
     LIMIT ${sqlLimit} OFFSET ${offsetNum};
   `;

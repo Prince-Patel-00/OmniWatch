@@ -14,7 +14,7 @@ import {
   updateMediaTotalSeasons
 } from '../db.js';
 import { normalizeTitle } from '@omniwatch/shared';
-import { decodeCursor, isItemAfterCursor, parseExcludeIds } from '../dbShared.js';
+import { decodeCursor, isItemAfterCursor, parseExcludeIds, getEffectivePopularity } from '../dbShared.js';
 
 const ACRONYM_MAP = {
   'got': 'Game of Thrones',
@@ -506,8 +506,8 @@ export class ProviderOrchestrator {
     if (cachedHits.length < neededHits) {
       if (targetChar) {
         // Dedicated Character / Actor Search across ALL categories (Movies, Series, Anime)
-        if (type === 'All' || type === 'Anime' || type === 'Movie') {
-          const aniFormat = type === 'Movie' ? 'Movie' : (type === 'Anime' && activeAnimeFormat !== 'All' ? activeAnimeFormat : null);
+        if (type === 'All' || type === 'Anime') {
+          const aniFormat = type === 'Anime' && activeAnimeFormat !== 'All' ? activeAnimeFormat : null;
           promises.push(
             this.anilist.searchByCharacter(targetChar, {
               format: aniFormat,
@@ -556,8 +556,8 @@ export class ProviderOrchestrator {
         }
       } else {
         // General Universal Search across all sources
-        if (type === 'All' || type === 'Anime' || type === 'Movie') {
-          const aniFormat = type === 'Movie' ? 'Movie' : (type === 'Anime' && activeAnimeFormat !== 'All' ? activeAnimeFormat : null);
+        if (type === 'All' || type === 'Anime') {
+          const aniFormat = type === 'Anime' && activeAnimeFormat !== 'All' ? activeAnimeFormat : null;
           promises.push(
             this.anilist.search(cleanQuery, { format: aniFormat, page: pageNum, perPage: limitNum, genre, sort })
               .then(async (aniResults) => {
@@ -633,11 +633,7 @@ export class ProviderOrchestrator {
     // 5. Apply filters
     let filtered = mergedResults;
     if (type !== 'All') {
-      if (type === 'Movie') {
-        filtered = filtered.filter(item => item.mediaType === 'Movie' || item.format === 'Movie' || item.isMovie);
-      } else {
-        filtered = filtered.filter(item => item.mediaType === type);
-      }
+      filtered = filtered.filter(item => item.mediaType === type);
     }
     if (type === 'Anime' && activeAnimeFormat !== 'All') {
       filtered = filtered.filter(item => item.format === activeAnimeFormat);
@@ -795,7 +791,7 @@ export class ProviderOrchestrator {
         if (query && query.trim()) {
           return list.sort((a, b) => calculateRelevance(b, query) - calculateRelevance(a, query));
         }
-        return list.sort((a, b) => (b.popularityScore || 0) - (a.popularityScore || 0));
+        return list.sort((a, b) => getEffectivePopularity(b) - getEffectivePopularity(a));
     }
   }
 
@@ -952,11 +948,7 @@ export class ProviderOrchestrator {
 
     let filtered = merged;
     if (type !== 'All') {
-      if (type === 'Movie') {
-        filtered = filtered.filter(item => item.mediaType === 'Movie' || item.format === 'Movie' || item.isMovie);
-      } else {
-        filtered = filtered.filter(item => item.mediaType === type);
-      }
+      filtered = filtered.filter(item => item.mediaType === type);
     }
     if (type === 'Anime' && activeAnimeFormat !== 'All') {
       filtered = filtered.filter(item => item.format === activeAnimeFormat);
@@ -1074,11 +1066,7 @@ export class ProviderOrchestrator {
 
     let filtered = merged;
     if (type !== 'All') {
-      if (type === 'Movie') {
-        filtered = filtered.filter(item => item.mediaType === 'Movie' || item.format === 'Movie' || item.isMovie);
-      } else {
-        filtered = filtered.filter(item => item.mediaType === type);
-      }
+      filtered = filtered.filter(item => item.mediaType === type);
     }
     if (type === 'Anime' && activeAnimeFormat !== 'All') {
       filtered = filtered.filter(item => item.format === activeAnimeFormat);

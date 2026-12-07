@@ -135,4 +135,15 @@ describe('OmniWatch Keyset Cursor & Dual-DB Shared Parity Suite', () => {
     assert.equal(json.success, true);
     assert.ok(Array.isArray(json.data));
   });
+
+  it('GET /api/global/trending with type=Movie returns strict Movie records (never Anime Movie leakage)', async () => {
+    const res = await fetch(`${SERVER_BASE}/global/trending?type=Movie&limit=15`);
+    assert.equal(res.status, 200);
+    const json = await res.json();
+    assert.equal(json.success, true);
+    assert.ok(json.data.length > 0, 'Movies tab should return live Movie items');
+    for (const item of json.data) {
+      assert.equal(item.mediaType, 'Movie');
+    }
+  });
 });

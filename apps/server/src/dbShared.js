@@ -47,6 +47,20 @@ export function normalizeSortKey(sort = 'popularity_desc') {
   return 'popularity_desc';
 }
 
+export function getEffectivePopularity(item) {
+  if (!item) return -1;
+  const raw = item.popularityScore ?? item.popularity_score;
+  if (raw === null || raw === undefined || !Number.isFinite(Number(raw))) return -1;
+  const num = Number(raw);
+  const mType = item.mediaType ?? item.media_type;
+  if (mType === 'Anime') return num / 1500.0;
+  if (mType === 'Movie') return num * 2.2;
+  if (mType === 'Series') return num * 1.4;
+  return num;
+}
+
+export const SQLITE_BALANCED_POP_EXPR = `(CASE WHEN popularity_score IS NULL THEN -1 WHEN media_type = 'Anime' THEN popularity_score / 1500.0 WHEN media_type = 'Movie' THEN popularity_score * 2.2 WHEN media_type = 'Series' THEN popularity_score * 1.4 ELSE popularity_score END)`;
+
 export function encodeCursor({ sort = 'popularity_desc', item } = {}) {
   if (!item || !item.id) return null;
   const sKey = normalizeSortKey(sort);
@@ -58,7 +72,7 @@ export function encodeCursor({ sort = 'popularity_desc', item } = {}) {
   } else if (sKey === 'title_asc') {
     v = item.title ?? '';
   } else {
-    v = item.popularityScore ?? item.popularity_score ?? null;
+    v = getEffectivePopularity(item);
   }
   return Buffer.from(JSON.stringify({ sort: sKey, v, id: String(item.id) }), 'utf8').toString('base64url');
 }
@@ -88,10 +102,16 @@ export function isItemAfterCursor(item, cursorObj) {
     const b = String(cursorObj.v ?? '');
     return a > b || (a === b && itemId > cursorObj.id);
   }
-  const raw = cursorObj.sort === 'rating_desc'
-    ? item.rating
-    : (cursorObj.sort === 'release_desc' ? (item.releaseYear ?? item.release_year) : (item.popularityScore ?? item.popularity_score));
-  const a = raw !== null && raw !== undefined && Number.isFinite(Number(raw)) ? Number(raw) : -1;
+  let a;
+  if (cursorObj.sort === 'rating_desc') {
+    const raw = item.rating;
+    a = raw !== null && raw !== undefined && Number.isFinite(Number(raw)) ? Number(raw) : -1;
+  } else if (cursorObj.sort === 'release_desc') {
+    const raw = item.releaseYear ?? item.release_year;
+    a = raw !== null && raw !== undefined && Number.isFinite(Number(raw)) ? Number(raw) : -1;
+  } else {
+    a = getEffectivePopularity(item);
+  }
   const b = cursorObj.v !== null && cursorObj.v !== undefined && Number.isFinite(Number(cursorObj.v)) ? Number(cursorObj.v) : -1;
   return a < b || (a === b && itemId > cursorObj.id);
 }
@@ -112,7 +132,7 @@ export function appendSqliteKeysetAndSort(sql, params, sort = 'popularity_desc',
       params.push(v, v, cursorObj.id);
     } else {
       const v = cursorObj.v !== null && Number.isFinite(Number(cursorObj.v)) ? Number(cursorObj.v) : -1;
-      sql += ' AND (COALESCE(popularity_score, -1) < ? OR (COALESCE(popularity_score, -1) = ? AND id > ?))';
+      sql += ` AND (${SQLITE_BALANCED_POP_EXPR} < ? OR (${SQLITE_BALANCED_POP_EXPR} = ? AND id > ?))`;
       params.push(v, v, cursorObj.id);
     }
   }
@@ -130,7 +150,7 @@ export function appendSqliteKeysetAndSort(sql, params, sort = 'popularity_desc',
       break;
     case 'popularity_desc':
     default:
-      sql += ' ORDER BY popularity_score DESC NULLS LAST, id ASC';
+      sql += ` ORDER BY ${SQLITE_BALANCED_POP_EXPR} DESC, id ASC`;
       break;
   }
 

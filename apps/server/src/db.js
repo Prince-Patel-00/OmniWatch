@@ -1126,12 +1126,8 @@ export function getCachedTrending(type = 'All', limit = 24, opts = {}) {
   const params = [];
 
   if (type && type !== 'All') {
-    if (type === 'Movie') {
-      sql += " AND (media_type = 'Movie' OR format = 'Movie')";
-    } else {
-      sql += ' AND media_type = ?';
-      params.push(type);
-    }
+    sql += ' AND media_type = ?';
+    params.push(type);
   }
 
   const activeFormat = animeFormat !== 'All' ? animeFormat : (format !== 'All' ? format : 'All');
