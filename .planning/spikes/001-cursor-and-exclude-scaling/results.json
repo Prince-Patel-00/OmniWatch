@@ -1,0 +1,226 @@
+{
+  "generatedAt": "2026-12-07T08:33:07.292Z",
+  "totalEligibleRows": 1955,
+  "avgIdLengthChars": 15.74,
+  "httpCliff": {
+    "nodeMaxHeaderSize": 16384,
+    "maxOkCount": 900,
+    "maxOkBytes": 16021,
+    "firstFailCount": 925,
+    "firstFailBytes": 16375,
+    "firstFailStatus": 431
+  },
+  "offsetStats": [
+    {
+      "page": 1,
+      "offset": 0,
+      "rows": 25,
+      "offsetMs": 370.2,
+      "excludeIdsCount": 0,
+      "excludeUrlBytes": 95,
+      "excludeMs": 144.9,
+      "firstId": "omni_ani_16498"
+    },
+    {
+      "page": 10,
+      "offset": 225,
+      "rows": 25,
+      "offsetMs": 95.3,
+      "excludeIdsCount": 225,
+      "excludeUrlBytes": 3917,
+      "excludeMs": 91.3,
+      "firstId": "omni_ani_145728"
+    },
+    {
+      "page": 25,
+      "offset": 600,
+      "rows": 25,
+      "offsetMs": 87.5,
+      "excludeIdsCount": 600,
+      "excludeUrlBytes": 10412,
+      "excludeMs": 160.6,
+      "firstId": "omni_ani_1651"
+    },
+    {
+      "page": 40,
+      "offset": 975,
+      "rows": 25,
+      "offsetMs": 84.7,
+      "excludeIdsCount": 975,
+      "excludeUrlBytes": 17039,
+      "excludeMs": 149.3,
+      "firstId": "omni_tv_89"
+    },
+    {
+      "page": 60,
+      "offset": 1475,
+      "rows": 25,
+      "offsetMs": 87.7,
+      "excludeIdsCount": 1475,
+      "excludeUrlBytes": 26460,
+      "excludeMs": 182.2,
+      "firstId": "omni_tmdb_m_1891"
+    },
+    {
+      "page": 75,
+      "offset": 1850,
+      "rows": 25,
+      "offsetMs": 80.6,
+      "excludeIdsCount": 1850,
+      "excludeUrlBytes": 34370,
+      "excludeMs": null,
+      "firstId": "omni_tmdb_tv_3193287"
+    }
+  ],
+  "keysetStats": [
+    {
+      "page": 1,
+      "rows": 25,
+      "keysetMs": 71.5,
+      "cursorBytes": 0,
+      "firstId": "omni_ani_16498",
+      "matchesOffsetExact": true
+    },
+    {
+      "page": 10,
+      "rows": 25,
+      "keysetMs": 74,
+      "cursorBytes": 46,
+      "firstId": "omni_ani_145728",
+      "matchesOffsetExact": true
+    },
+    {
+      "page": 25,
+      "rows": 25,
+      "keysetMs": 74.1,
+      "cursorBytes": 43,
+      "firstId": "omni_ani_1651",
+      "matchesOffsetExact": true
+    },
+    {
+      "page": 40,
+      "rows": 25,
+      "keysetMs": 74.8,
+      "cursorBytes": 34,
+      "firstId": "omni_tv_89",
+      "matchesOffsetExact": true
+    },
+    {
+      "page": 60,
+      "rows": 25,
+      "keysetMs": 75.4,
+      "cursorBytes": 52,
+      "firstId": "omni_tmdb_m_1891",
+      "matchesOffsetExact": true
+    },
+    {
+      "page": 75,
+      "rows": 25,
+      "keysetMs": 71.2,
+      "cursorBytes": 51,
+      "firstId": "omni_tmdb_tv_3193287",
+      "matchesOffsetExact": true
+    }
+  ],
+  "fullKeysetWalk": {
+    "pagesWalked": 20,
+    "expectedTotal": 1955,
+    "walkCovered": 1955,
+    "walkDupes": 0,
+    "walkMs": 1520.7
+  },
+  "events": [
+    {
+      "ts": "2026-12-07T08:33:03.745Z",
+      "category": "neon-scan",
+      "message": "Loaded 1955 non-subsequent rows from cached_media",
+      "totalEligible": 1955
+    },
+    {
+      "ts": "2026-12-07T08:33:04.333Z",
+      "category": "page-benchmark",
+      "message": "Page 1 compared",
+      "offsetMs": 370.2,
+      "excludeMs": 144.9,
+      "keysetMs": 71.5,
+      "excludeUrlBytes": 95,
+      "cursorBytes": 0,
+      "matchesOffsetExact": true
+    },
+    {
+      "ts": "2026-12-07T08:33:04.594Z",
+      "category": "page-benchmark",
+      "message": "Page 10 compared",
+      "offsetMs": 95.3,
+      "excludeMs": 91.3,
+      "keysetMs": 74,
+      "excludeUrlBytes": 3917,
+      "cursorBytes": 46,
+      "matchesOffsetExact": true
+    },
+    {
+      "ts": "2026-12-07T08:33:04.917Z",
+      "category": "page-benchmark",
+      "message": "Page 25 compared",
+      "offsetMs": 87.5,
+      "excludeMs": 160.6,
+      "keysetMs": 74.1,
+      "excludeUrlBytes": 10412,
+      "cursorBytes": 43,
+      "matchesOffsetExact": true
+    },
+    {
+      "ts": "2026-12-07T08:33:05.226Z",
+      "category": "page-benchmark",
+      "message": "Page 40 compared",
+      "offsetMs": 84.7,
+      "excludeMs": 149.3,
+      "keysetMs": 74.8,
+      "excludeUrlBytes": 17039,
+      "cursorBytes": 34,
+      "matchesOffsetExact": true
+    },
+    {
+      "ts": "2026-12-07T08:33:05.572Z",
+      "category": "page-benchmark",
+      "message": "Page 60 compared",
+      "offsetMs": 87.7,
+      "excludeMs": 182.2,
+      "keysetMs": 75.4,
+      "excludeUrlBytes": 26460,
+      "cursorBytes": 52,
+      "matchesOffsetExact": true
+    },
+    {
+      "ts": "2026-12-07T08:33:05.725Z",
+      "category": "page-benchmark",
+      "message": "Page 75 compared",
+      "offsetMs": 80.6,
+      "excludeMs": null,
+      "keysetMs": 71.2,
+      "excludeUrlBytes": 34370,
+      "cursorBytes": 51,
+      "matchesOffsetExact": true
+    },
+    {
+      "ts": "2026-12-07T08:33:07.292Z",
+      "category": "keyset-full-walk",
+      "message": "Walked 1955/1955 rows in 20 pages (1520.7ms), dupes=0",
+      "walkMs": 1520.7,
+      "walkDupes": 0,
+      "walkCovered": 1955,
+      "expectedTotal": 1955
+    },
+    {
+      "ts": "2026-12-07T08:33:07.292Z",
+      "category": "http-url-cliff",
+      "message": "HTTP GET excludeIds failed at 925 IDs (16375 bytes, status=431)",
+      "nodeMaxHeaderSize": 16384,
+      "maxOkCount": 900,
+      "maxOkBytes": 16021,
+      "firstFailCount": 925,
+      "firstFailBytes": 16375,
+      "firstFailStatus": 431
+    }
+  ]
+}

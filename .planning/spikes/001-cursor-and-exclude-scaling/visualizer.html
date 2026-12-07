@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Spike 001: Cursor vs excludeIds Scaling Explorer</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0e14;
+      --card: #131923;
+      --border: #232d3f;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #58a6ff;
+      --good: #3fb950;
+      --warn: #d29922;
+      --bad: #f85149;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 24px; background: var(--bg); color: var(--text);
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      line-height: 1.5;
+    }
+    .wrap { max-width: 1120px; margin: 0 auto; display: grid; gap: 18px; }
+    header { display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 12px; }
+    h1 { margin: 0; font-size: 1.4rem; }
+    .sub { color: var(--muted); font-size: 0.9rem; margin-top: 4px; }
+    .badge { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 0.78rem; font-weight: 600; background: #163022; color: var(--good); border: 1px solid #26543a; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+    .kpi-label { font-size: 0.78rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .kpi-val { font-size: 1.5rem; font-weight: 700; margin-top: 4px; }
+    .kpi-note { font-size: 0.82rem; color: var(--muted); margin-top: 4px; }
+    .bad { color: var(--bad); } .good { color: var(--good); } .warn { color: var(--warn); }
+    table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; }
+    .controls { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
+    input[type="range"] { flex: 1; min-width: 220px; }
+    button {
+      background: #1f2a3a; color: var(--text); border: 1px solid var(--border);
+      padding: 8px 14px; border-radius: 8px; cursor: pointer; font-weight: 600;
+    }
+    button:hover { border-color: var(--accent); }
+    pre {
+      margin: 0; background: #080b10; border: 1px solid var(--border); border-radius: 8px;
+      padding: 12px; font-size: 0.8rem; max-height: 260px; overflow: auto;
+    }
+    .bar-bg { background: #080b10; height: 10px; border-radius: 999px; overflow: hidden; margin-top: 6px; }
+    .bar-fill { height: 100%; transition: width 150ms ease; }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Spike 001: Cursor Pagination vs. <code>excludeIds</code> Scaling</h1>
+      <div class="sub">Real measurements against OmniWatch Neon PostgreSQL (1,955 eligible records) and Node HTTP server</div>
+    </div>
+    <span class="badge">VERDICT: PARTIAL ⚠ (excludeIds fails @ 925 IDs / Keyset Validated)</span>
+  </header>
+
+  <div class="grid" id="kpis"></div>
+
+  <div class="card">
+    <h2 style="margin:0 0 10px;font-size:1.05rem;">Interactive Deep-Scroll Simulator (25 items / page)</h2>
+    <div class="controls">
+      <label for="pageRange"><strong>Target Page:</strong> <span id="pageLabel">38</span></label>
+      <input id="pageRange" type="range" min="1" max="78" value="38" />
+      <label for="pageSizeSelect">Page Size:
+        <select id="pageSizeSelect">
+          <option value="25" selected>25</option>
+          <option value="50">50</option>
+        </select>
+      </label>
+    </div>
+    <div class="grid" style="margin-top:14px;">
+      <div>
+        <div class="kpi-label">Legacy GET <code>excludeIds</code> URL Size</div>
+        <div class="kpi-val" id="simExcludeBytes">-</div>
+        <div class="bar-bg"><div id="simExcludeBar" class="bar-fill"></div></div>
+        <div class="kpi-note" id="simExcludeStatus">-</div>
+      </div>
+      <div>
+        <div class="kpi-label">Keyset Cursor Token Size</div>
+        <div class="kpi-val good" id="simCursorBytes">~46 B</div>
+        <div class="bar-bg"><div class="bar-fill" style="width:1%;background:var(--good);"></div></div>
+        <div class="kpi-note good">Constant size at any depth (HTTP 200 across all 1,955 rows)</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2 style="margin:0 0 10px;font-size:1.05rem;">Observed Neon Benchmark Table</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Page</th>
+          <th>OFFSET (ms)</th>
+          <th>excludeIds (ms)</th>
+          <th>excludeIds URL Size</th>
+          <th>Keyset Cursor (ms)</th>
+          <th>Cursor Token Size</th>
+          <th>Matches OFFSET?</th>
+        </tr>
+      </thead>
+      <tbody id="benchBody"></tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+      <h2 style="margin:0;font-size:1.05rem;">Forensic Event Log</h2>
+      <button id="exportBtn">Export results.json</button>
+    </div>
+    <pre id="eventLog"></pre>
+  </div>
+</div>
+
+<script>
+const FALLBACK_DATA = {
+  totalEligibleRows: 1955,
+  avgIdLengthChars: 15.74,
+  httpCliff: { nodeMaxHeaderSize: 16384, maxOkCount: 900, maxOkBytes: 16021, firstFailCount: 925, firstFailBytes: 16375, firstFailStatus: 431 },
+  offsetStats: [
+    { page: 1, offset: 0, offsetMs: 370.2, excludeIdsCount: 0, excludeUrlBytes: 95, excludeMs: 144.9 },
+    { page: 10, offset: 225, offsetMs: 95.3, excludeIdsCount: 225, excludeUrlBytes: 3917, excludeMs: 91.3 },
+    { page: 25, offset: 600, offsetMs: 87.5, excludeIdsCount: 600, excludeUrlBytes: 10412, excludeMs: 160.6 },
+    { page: 40, offset: 975, offsetMs: 84.7, excludeIdsCount: 975, excludeUrlBytes: 17039, excludeMs: 149.3 },
+    { page: 60, offset: 1475, offsetMs: 87.7, excludeIdsCount: 1475, excludeUrlBytes: 26460, excludeMs: 182.2 },
+    { page: 75, offset: 1850, offsetMs: 80.6, excludeIdsCount: 1850, excludeUrlBytes: 34370, excludeMs: null }
+  ],
+  keysetStats: [
+    { page: 1, keysetMs: 71.5, cursorBytes: 0, matchesOffsetExact: true },
+    { page: 10, keysetMs: 74, cursorBytes: 46, matchesOffsetExact: true },
+    { page: 25, keysetMs: 74.1, cursorBytes: 43, matchesOffsetExact: true },
+    { page: 40, keysetMs: 74.8, cursorBytes: 34, matchesOffsetExact: true },
+    { page: 60, keysetMs: 75.4, cursorBytes: 52, matchesOffsetExact: true },
+    { page: 75, keysetMs: 71.2, cursorBytes: 51, matchesOffsetExact: true }
+  ],
+  fullKeysetWalk: { pagesWalked: 20, expectedTotal: 1955, walkCovered: 1955, walkDupes: 0, walkMs: 1520.7 },
+  events: []
+};
+
+async function init() {
+  let data = FALLBACK_DATA;
+  try {
+    const res = await fetch('./results.json');
+    if (res.ok) data = await res.json();
+  } catch (_) {}
+
+  document.getElementById('kpis').innerHTML = `
+    <div class="card">
+      <div class="kpi-label">Eligible Neon Titles</div>
+      <div class="kpi-val">${data.totalEligibleRows}</div>
+      <div class="kpi-note">Avg canonical ID: ${data.avgIdLengthChars} chars (+ <code>%2C</code> = ~18.7 B)</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">HTTP GET Crash Cliff</div>
+      <div class="kpi-val bad">${data.httpCliff.firstFailCount} IDs (HTTP ${data.httpCliff.firstFailStatus})</div>
+      <div class="kpi-note">${data.httpCliff.firstFailBytes} B exceeds Node ${data.httpCliff.nodeMaxHeaderSize} B header cap</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">Full Keyset Walk Coverage</div>
+      <div class="kpi-val good">${data.fullKeysetWalk.walkCovered} / ${data.fullKeysetWalk.expectedTotal}</div>
+      <div class="kpi-note">${data.fullKeysetWalk.walkDupes} dupes in ${data.fullKeysetWalk.walkMs} ms (${data.fullKeysetWalk.pagesWalked} pages)</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">Deep Page 60 Latency</div>
+      <div class="kpi-val good">${data.keysetStats[4].keysetMs} ms</div>
+      <div class="kpi-note">vs ${data.offsetStats[4].excludeMs} ms w/ excludeIds (cursor = ${data.keysetStats[4].cursorBytes} B)</div>
+    </div>
+  `;
+
+  document.getElementById('benchBody').innerHTML = data.offsetStats.map((o, i) => {
+    const k = data.keysetStats[i];
+    const urlClass = o.excludeUrlBytes >= data.httpCliff.nodeMaxHeaderSize ? 'bad' : (o.excludeUrlBytes >= 8000 ? 'warn' : '');
+    return `<tr>
+      <td>Page ${o.page}</td>
+      <td>${o.offsetMs} ms</td>
+      <td>${o.excludeMs == null ? '<span class="bad">Skipped (over cap)</span>' : o.excludeMs + ' ms'}</td>
+      <td class="${urlClass}">${o.excludeUrlBytes.toLocaleString()} B (${o.excludeIdsCount} IDs)</td>
+      <td class="good">${k.keysetMs} ms</td>
+      <td class="good">${k.cursorBytes} B</td>
+      <td>${k.matchesOffsetExact ? '✓ Yes' : '✗ No'}</td>
+    </tr>`;
+  }).join('');
+
+  document.getElementById('eventLog').textContent = JSON.stringify(data.events, null, 2);
+
+  function updateSim() {
+    const page = parseInt(document.getElementById('pageRange').value, 10);
+    const size = parseInt(document.getElementById('pageSizeSelect').value, 10);
+    document.getElementById('pageLabel').textContent = page;
+    const seenIds = Math.max(0, (page - 1) * size);
+    const estBytes = Math.round(95 + seenIds * (data.avgIdLengthChars + 3));
+    const pct = Math.min(100, Math.round((estBytes / data.httpCliff.nodeMaxHeaderSize) * 100));
+    const el = document.getElementById('simExcludeBytes');
+    const bar = document.getElementById('simExcludeBar');
+    const st = document.getElementById('simExcludeStatus');
+    el.textContent = `${estBytes.toLocaleString()} B (${seenIds} IDs)`;
+    bar.style.width = `${pct}%`;
+    if (estBytes >= data.httpCliff.nodeMaxHeaderSize) {
+      el.className = 'kpi-val bad';
+      bar.style.background = 'var(--bad)';
+      st.className = 'kpi-note bad';
+      st.textContent = `Fails HTTP 431 (exceeds ${data.httpCliff.nodeMaxHeaderSize.toLocaleString()} B Node header limit)`;
+    } else if (estBytes >= 4096) {
+      el.className = 'kpi-val warn';
+      bar.style.background = 'var(--warn)';
+      st.className = 'kpi-note warn';
+      st.textContent = 'At risk on strict 4–8 KB edge proxies / CDNs';
+    } else {
+      el.className = 'kpi-val good';
+      bar.style.background = 'var(--good)';
+      st.className = 'kpi-note good';
+      st.textContent = 'Within safe GET query length';
+    }
+    document.getElementById('simCursorBytes').textContent = page === 1 ? '0 B' : '~46 B';
+  }
+
+  document.getElementById('pageRange').addEventListener('input', updateSim);
+  document.getElementById('pageSizeSelect').addEventListener('change', updateSim);
+  updateSim();
+
+  document.getElementById('exportBtn').addEventListener('click', () => {
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'spike-001-results.json';
+    a.click();
+    URL.revokeObjectURL(url);
+  });
+}
+init();
+</script>
+</body>
+</html>
