@@ -1,0 +1,125 @@
+{
+  "generatedAt": "2026-12-07T08:48:40.979Z",
+  "totalRowsChecked": 1951,
+  "pgDefaultOrderVsLocaleCompareMismatches": 81,
+  "sampleRawMismatches": [
+    {
+      "index": 4,
+      "a": "! EXCLAMATION",
+      "b": "! [ai-ou]"
+    },
+    {
+      "index": 6,
+      "a": "!ALBUM_FINAL-REAL",
+      "b": "!Aitsa"
+    },
+    {
+      "index": 15,
+      "a": "!WAR!",
+      "b": "!efliH"
+    },
+    {
+      "index": 38,
+      "a": "\"Work in Progress\"",
+      "b": "\"crash canyon\""
+    },
+    {
+      "index": 45,
+      "a": "#I'm Looking For a Zombie",
+      "b": "(Title to be Announced)"
+    },
+    {
+      "index": 46,
+      "a": "(Title to be Announced)",
+      "b": "-Zen- Grogu and Dust Bunnies"
+    },
+    {
+      "index": 79,
+      "a": "99 Homes",
+      "b": "?/Rhythmic Triangles/Fighting Cards"
+    },
+    {
+      "index": 155,
+      "a": "Attack on Titan Picture Drama",
+      "b": "Attack on Titan ~Chronicle~"
+    },
+    {
+      "index": 164,
+      "a": "B'T-X NEO",
+      "b": "B.R.I"
+    },
+    {
+      "index": 180,
+      "a": "BREACH",
+      "b": "Backrooms"
+    }
+  ],
+  "pgLowerOrderVsLocaleCompareMismatches": 26,
+  "jsLowerOrderVsLocaleCompareMismatches": 27,
+  "neonPage1TitleAscLocaleViolations": 3,
+  "events": [
+    {
+      "ts": "2026-12-07T08:48:40.981Z",
+      "category": "collation-audit",
+      "message": "Checked 1951 rows: pgDefault mismatches=81, pgLOWER mismatches=26, jsLower mismatches=27",
+      "generatedAt": "2026-12-07T08:48:40.979Z",
+      "totalRowsChecked": 1951,
+      "pgDefaultOrderVsLocaleCompareMismatches": 81,
+      "sampleRawMismatches": [
+        {
+          "index": 4,
+          "a": "! EXCLAMATION",
+          "b": "! [ai-ou]"
+        },
+        {
+          "index": 6,
+          "a": "!ALBUM_FINAL-REAL",
+          "b": "!Aitsa"
+        },
+        {
+          "index": 15,
+          "a": "!WAR!",
+          "b": "!efliH"
+        },
+        {
+          "index": 38,
+          "a": "\"Work in Progress\"",
+          "b": "\"crash canyon\""
+        },
+        {
+          "index": 45,
+          "a": "#I'm Looking For a Zombie",
+          "b": "(Title to be Announced)"
+        },
+        {
+          "index": 46,
+          "a": "(Title to be Announced)",
+          "b": "-Zen- Grogu and Dust Bunnies"
+        },
+        {
+          "index": 79,
+          "a": "99 Homes",
+          "b": "?/Rhythmic Triangles/Fighting Cards"
+        },
+        {
+          "index": 155,
+          "a": "Attack on Titan Picture Drama",
+          "b": "Attack on Titan ~Chronicle~"
+        },
+        {
+          "index": 164,
+          "a": "B'T-X NEO",
+          "b": "B.R.I"
+        },
+        {
+          "index": 180,
+          "a": "BREACH",
+          "b": "Backrooms"
+        }
+      ],
+      "pgLowerOrderVsLocaleCompareMismatches": 26,
+      "jsLowerOrderVsLocaleCompareMismatches": 27,
+      "neonPage1TitleAscLocaleViolations": 3
+    }
+  ]
+}

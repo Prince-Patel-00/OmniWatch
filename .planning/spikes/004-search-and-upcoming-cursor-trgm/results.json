@@ -1,0 +1,77 @@
+{
+  "generatedAt": "2026-12-07T08:48:39.626Z",
+  "searchStats": [
+    {
+      "query": "love",
+      "totalMatches": 29,
+      "keysetWalked": 29,
+      "pagesOf50": 1,
+      "countMs": 308.6,
+      "walkMs": 228.5,
+      "wouldExceed925Cliff": false
+    },
+    {
+      "query": "story",
+      "totalMatches": 17,
+      "keysetWalked": 17,
+      "pagesOf50": 1,
+      "countMs": 69,
+      "walkMs": 73.8,
+      "wouldExceed925Cliff": false
+    },
+    {
+      "query": "a",
+      "totalMatches": 1682,
+      "keysetWalked": 1682,
+      "pagesOf50": 34,
+      "countMs": 71.2,
+      "walkMs": 2893,
+      "wouldExceed925Cliff": true
+    }
+  ],
+  "searchPage12Count": 25,
+  "upcomingEligibleCount": 515,
+  "events": [
+    {
+      "ts": "2026-12-07T08:48:35.990Z",
+      "category": "search-cursor",
+      "message": "q=\"love\": 29/29 covered in 1 pages (228.5ms), exceeds925=false",
+      "query": "love",
+      "totalMatches": 29,
+      "keysetWalked": 29,
+      "pagesOf50": 1,
+      "countMs": 308.6,
+      "walkMs": 228.5,
+      "wouldExceed925Cliff": false
+    },
+    {
+      "ts": "2026-12-07T08:48:36.133Z",
+      "category": "search-cursor",
+      "message": "q=\"story\": 17/17 covered in 1 pages (73.8ms), exceeds925=false",
+      "query": "story",
+      "totalMatches": 17,
+      "keysetWalked": 17,
+      "pagesOf50": 1,
+      "countMs": 69,
+      "walkMs": 73.8,
+      "wouldExceed925Cliff": false
+    },
+    {
+      "ts": "2026-12-07T08:48:39.098Z",
+      "category": "search-cursor",
+      "message": "q=\"a\": 1682/1682 covered in 34 pages (2893ms), exceeds925=true",
+      "query": "a",
+      "totalMatches": 1682,
+      "keysetWalked": 1682,
+      "pagesOf50": 34,
+      "countMs": 71.2,
+      "walkMs": 2893,
+      "wouldExceed925Cliff": true
+    },
+    {
+      "ts": "2026-12-07T08:48:39.558Z",
+      "category": "search-deep-page",
+      "message": "searchCachedMedia(\"a\", page=12) returned 25 items"
+    }
+  ]
+}

@@ -1,0 +1,124 @@
+{
+  "generatedAt": "2026-12-07T08:49:00.051Z",
+  "coldSubprocess": {
+    "totalMs": 368.3,
+    "engine": "Neon Serverless PostgreSQL",
+    "dbLatencyMs": 0,
+    "status": "ok",
+    "spawnWallMs": 869.4
+  },
+  "warmHealth": {
+    "ms": 294.1,
+    "statusCode": 200,
+    "engine": "Neon Serverless PostgreSQL"
+  },
+  "trendingPage1Cold": {
+    "ms": 421.2,
+    "count": 25,
+    "nextCursorBytes": 80
+  },
+  "trendingPage1WarmCache": {
+    "ms": 0.4,
+    "count": 25
+  },
+  "trendingPage2Cursor": {
+    "ms": 204.8,
+    "count": 25,
+    "urlBytes": 136
+  },
+  "cacheWarm": {
+    "ms": 380.2,
+    "statusCode": 200,
+    "totalMs": 379,
+    "warmed": [
+      {
+        "type": "All",
+        "count": 15,
+        "ms": 162
+      },
+      {
+        "type": "Series",
+        "count": 15,
+        "ms": 340
+      },
+      {
+        "type": "Movie",
+        "count": 15,
+        "ms": 376
+      },
+      {
+        "type": "Anime",
+        "count": 15,
+        "ms": 379
+      }
+    ]
+  },
+  "events": [
+    {
+      "ts": "2026-12-07T08:48:58.748Z",
+      "category": "cold-start",
+      "message": "Cold serverless health: total=368.3ms, db=0ms",
+      "totalMs": 368.3,
+      "engine": "Neon Serverless PostgreSQL",
+      "dbLatencyMs": 0,
+      "status": "ok",
+      "spawnWallMs": 869.4
+    },
+    {
+      "ts": "2026-12-07T08:48:59.043Z",
+      "category": "warm-health",
+      "message": "Warm health: 294.1ms (200)",
+      "ms": 294.1
+    },
+    {
+      "ts": "2026-12-07T08:48:59.465Z",
+      "category": "trending-cursor-page1",
+      "message": "Page 1 trending (hideInCatalog=true): 421.2ms, count=25, cursorLen=80",
+      "ms": 421.2,
+      "count": 25,
+      "cursorBytes": 80
+    },
+    {
+      "ts": "2026-12-07T08:48:59.466Z",
+      "category": "trending-mem-cached",
+      "message": "Warm mem-cached page 1: 0.4ms",
+      "ms": 0.4
+    },
+    {
+      "ts": "2026-12-07T08:48:59.671Z",
+      "category": "trending-cursor-page2",
+      "message": "Page 2 cursor request (136 B URL): 204.8ms, count=25",
+      "ms": 204.8,
+      "urlBytes": 136,
+      "count": 25
+    },
+    {
+      "ts": "2026-12-07T08:49:00.051Z",
+      "category": "cache-warm-endpoint",
+      "message": "/api/cache/warm: 380.2ms, status=200",
+      "ms": 380.2,
+      "warmed": [
+        {
+          "type": "All",
+          "count": 15,
+          "ms": 162
+        },
+        {
+          "type": "Series",
+          "count": 15,
+          "ms": 340
+        },
+        {
+          "type": "Movie",
+          "count": 15,
+          "ms": 376
+        },
+        {
+          "type": "Anime",
+          "count": 15,
+          "ms": 379
+        }
+      ]
+    }
+  ]
+}
