@@ -1,22 +1,19 @@
 # STATE.md — OmniWatch Project State
 
-**Current Milestone:** v2.6 Vercel Cloud Deployment & Serverless Production  
-**Status:** Milestone Complete (100% Verified)  
-**Active Phase:** All Phases Completed  
-**Last Action:** Milestone v2.6 fully completed and verified. 113 of 113 automated tests passing; production Vite build verified; serverless Express adapter and Neon PostgreSQL connection resilience verified; complete deployment guide `VERCEL_DEPLOYMENT.md` committed.  
-**Date:** 2026-10-09  
+**Current Milestone:** v2.7 Performance, Keyset Scalability & Architecture Hardening  
+**Status:** Executing (Autonomous)  
+**Active Phase:** Phase 5 — Keyset Cursor Pagination & Server-Side Catalog Exclusion  
+**Date:** 2026-12-07
 
 ## Progress Overview
 
 | Phase | Description | Status |
 |---|---|---|
-| Phase 1 | Serverless Database & Runtime Hardening (Neon Postgres & SQLite Decoupling) | ✅ Complete (Verified) |
-| Phase 2 | Vercel Monorepo Rewrites & Serverless Handler | ✅ Complete (Verified) |
-| Phase 3 | Cloud Health Check, Security & Environment Secrets | ✅ Complete (Verified) |
-| Phase 4 | Build Verification, Smoke Tests & Vercel Launch Guide | ✅ Complete (Verified) |
+| Phase 5 | Keyset Cursor Pagination & Server-Side Catalog Exclusion | 🔄 In Progress |
+| Phase 6 | Dual-DB Query Parity & Shared Filter Helpers | ⏳ Pending |
+| Phase 7 | Scheduled Cache Warmer & Cold-Latency Elimination | ⏳ Pending |
+| Phase 8 | MediaDetailModal Modular Decomposition & Final Verification | ⏳ Pending |
 
 ## Session Continuity
-- Total automated tests passing: 113 of 113 tests across 17 test suites (0 failures).
-- Production Build: `npm run build` succeeds in 4.37s.
-- Deployment Guide: `VERCEL_DEPLOYMENT.md` available in repository root.
-- Ready for GitHub push and Vercel Dashboard project import.
+- Baseline from v2.6 + `7f82891`: `113/113` tests passing; `npm run build` passing.
+- Spike 001 ([cursor-and-exclude-scaling](./spikes/001-cursor-and-exclude-scaling/README.md)): Proved `excludeIds` crashes at `925` IDs (`HTTP 431`), validated `(score, id)` keyset cursor (`1,955/1,955` rows, `0` dupes, `::double precision` cast requirement).
