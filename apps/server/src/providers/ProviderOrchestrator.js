@@ -14,6 +14,7 @@ import {
   updateMediaTotalSeasons
 } from '../db.js';
 import { normalizeTitle } from '@omniwatch/shared';
+import { decodeCursor, isItemAfterCursor, parseExcludeIds } from '../dbShared.js';
 
 const ACRONYM_MAP = {
   'got': 'Game of Thrones',
@@ -425,7 +426,22 @@ export class ProviderOrchestrator {
   /**
    * Universal Search across active providers with entity deduplication, character matching, and relevance ranking
    */
-  async search(query, { type = 'All', genre = 'All', year = null, sort = 'popularity_desc', animeFormat = 'All', format = 'All', page = 1, limit = 24, character = null, searchMode = 'all', mainCharOnly = false, excludeIds = '' } = {}) {
+  async search(query, {
+    type = 'All',
+    genre = 'All',
+    year = null,
+    sort = 'popularity_desc',
+    animeFormat = 'All',
+    format = 'All',
+    page = 1,
+    limit = 24,
+    character = null,
+    searchMode = 'all',
+    mainCharOnly = false,
+    excludeIds = '',
+    cursor = '',
+    excludeCatalogUserId = ''
+  } = {}) {
     const activeAnimeFormat = animeFormat !== 'All' ? animeFormat : (format !== 'All' ? format : 'All');
     const pageNum = Math.max(1, parseInt(page, 10) || 1);
     const limitNum = Math.max(1, parseInt(limit, 10) || 24);
@@ -433,16 +449,20 @@ export class ProviderOrchestrator {
     const targetChar = (character || (searchMode === 'character' ? query : '') || '').trim();
 
     if (!query && !targetChar) {
-      return this.getTrending({ type, sort, animeFormat: activeAnimeFormat, page: pageNum, limit: limitNum, genre, excludeIds });
+      return this.getTrending({ type, sort, animeFormat: activeAnimeFormat, page: pageNum, limit: limitNum, genre, excludeIds, cursor, excludeCatalogUserId });
     }
 
     const cleanQuery = (query || targetChar).trim();
-    const cacheKey = `search:${cleanQuery}:${type}:${genre}:${year || ''}:${sort}:${activeAnimeFormat}:${pageNum}:${limitNum}:${targetChar}:${searchMode}:${mainCharOnly}:${excludeIds}`;
+    const hasExcludes = Boolean(excludeIds && String(excludeIds).trim());
+    const hasCursor = Boolean(cursor && String(cursor).trim());
+    const cursorObj = hasCursor ? decodeCursor(cursor, sort) : null;
+    const cacheKey = `search:${cleanQuery}:${type}:${genre}:${year || ''}:${sort}:${activeAnimeFormat}:${pageNum}:${limitNum}:${targetChar}:${searchMode}:${mainCharOnly}:${excludeIds}:${cursor}:${excludeCatalogUserId}`;
     const memCached = this._getCachedResponse(cacheKey);
     if (memCached) return memCached;
 
     const qLower = cleanQuery.toLowerCase();
     const expandedQuery = ACRONYM_MAP[qLower] || ACRONYM_MAP[cleanQuery.replace(/[^a-z0-9]/gi, '').toLowerCase()] || cleanQuery;
+    const dbFetchLimit = (hasCursor || hasExcludes) ? limitNum + 30 : limitNum * pageNum + 30;
 
     // 1. Check local cache first for instant hits (with character support)
     // Fetch cached hits up to current page extent so all known items are sorted consistently
@@ -450,13 +470,15 @@ export class ProviderOrchestrator {
       type,
       genre,
       sort,
-      limit: limitNum * pageNum + 30,
+      limit: dbFetchLimit,
       page: 1,
       animeFormat: activeAnimeFormat,
       character: targetChar,
       searchMode,
       mainCharOnly,
-      excludeIds
+      excludeIds,
+      cursor,
+      excludeCatalogUserId
     });
 
     if (expandedQuery !== cleanQuery) {
@@ -464,20 +486,22 @@ export class ProviderOrchestrator {
         type,
         genre,
         sort,
-        limit: limitNum * pageNum + 30,
+        limit: dbFetchLimit,
         page: 1,
         animeFormat: activeAnimeFormat,
         character: targetChar,
         searchMode,
         mainCharOnly,
-        excludeIds
+        excludeIds,
+        cursor,
+        excludeCatalogUserId
       });
       cachedHits = this.deduplicateEntities([...cachedHits, ...expandedHits]);
     }
 
     // 2. Dispatch queries to relevant upstream providers concurrently if cache needs more hits
     const promises = [];
-    const neededHits = pageNum * limitNum;
+    const neededHits = (hasCursor || hasExcludes) ? limitNum : pageNum * limitNum;
 
     if (cachedHits.length < neededHits) {
       if (targetChar) {
@@ -656,14 +680,23 @@ export class ProviderOrchestrator {
       });
     }
 
-    // 6. Apply sorting with search relevance ranking
-    filtered = this.applySorting(filtered, sort, cleanQuery);
+    // 6. Apply sorting (monotonic keyset order when cursor is active, else search relevance ranking)
+    filtered = cursorObj
+      ? this.applySorting(filtered, sort)
+      : this.applySorting(filtered, sort, cleanQuery);
 
-    const excludeSet = new Set(
-      (typeof excludeIds === 'string' ? excludeIds.split(',') : Array.from(excludeIds || []))
-        .map(s => String(s).trim())
-        .filter(Boolean)
-    );
+    const excludeSet = new Set(parseExcludeIds(excludeIds));
+
+    if (cursorObj) {
+      filtered = filtered.filter(item => isItemAfterCursor(item, cursorObj));
+      if (excludeSet.size > 0) {
+        filtered = filtered.filter(item => !excludeSet.has(item.id) && !excludeSet.has(item.canonicalId));
+      }
+      const paged = await this.resolveSeriesSeasons(filtered.slice(0, limitNum));
+      const finalOut = stripHeavyListFields(paged);
+      this._setCachedResponse(cacheKey, finalOut);
+      return finalOut;
+    }
 
     if (excludeSet.size > 0) {
       filtered = filtered.filter(item => !excludeSet.has(item.id) && !excludeSet.has(item.canonicalId));
@@ -953,13 +986,46 @@ export class ProviderOrchestrator {
   /**
    * Get upcoming releases across providers
    */
-  async getUpcoming({ type = 'All', sort = 'release_desc', animeFormat = 'All', format = 'All', page = 1, limit = 24, genre = 'All', excludeIds = '' } = {}) {
+  async getUpcoming({
+    type = 'All',
+    sort = 'release_desc',
+    animeFormat = 'All',
+    format = 'All',
+    page = 1,
+    limit = 24,
+    genre = 'All',
+    excludeIds = '',
+    cursor = '',
+    excludeCatalogUserId = ''
+  } = {}) {
     const activeAnimeFormat = animeFormat !== 'All' ? animeFormat : (format !== 'All' ? format : 'All');
     const pageNum = Math.max(1, parseInt(page, 10) || 1);
     const limitNum = Math.max(1, parseInt(limit, 10) || 24);
-    const cacheKey = `upcoming:${type}:${sort}:${activeAnimeFormat}:${pageNum}:${limitNum}:${genre}:${excludeIds}`;
+    const cacheKey = `upcoming:${type}:${sort}:${activeAnimeFormat}:${pageNum}:${limitNum}:${genre}:${excludeIds}:${cursor}:${excludeCatalogUserId}`;
     const memCached = this._getCachedResponse(cacheKey);
     if (memCached) return memCached;
+
+    const hasExcludes = Boolean(excludeIds && String(excludeIds).trim());
+    const hasCursor = Boolean(cursor && String(cursor).trim());
+    const cursorObj = hasCursor ? decodeCursor(cursor, 'release_desc') : null;
+    const offsetNum = (hasExcludes || hasCursor) ? 0 : (pageNum - 1) * limitNum;
+
+    const cachedBefore = await getCachedTrending(type, limitNum + 15, {
+      animeFormat: activeAnimeFormat,
+      page: (hasExcludes || hasCursor) ? 1 : pageNum,
+      offset: offsetNum,
+      genre,
+      sort: 'release_desc',
+      excludeIds,
+      cursor,
+      excludeCatalogUserId
+    });
+    const dedupedBefore = this.deduplicateEntities(cachedBefore);
+    if (dedupedBefore.length >= limitNum) {
+      const finalOut = stripHeavyListFields(this.applySorting(dedupedBefore.slice(0, limitNum), sort));
+      this._setCachedResponse(cacheKey, finalOut);
+      return finalOut;
+    }
 
     const upstreamLimit = Math.max(limitNum + 10, 30);
     const promises = [];
@@ -987,15 +1053,21 @@ export class ProviderOrchestrator {
       await saveCanonicalMediaBatch(merged);
     } catch (e) { }
 
-    const excludeSet = new Set(
-      (typeof excludeIds === 'string' ? excludeIds.split(',') : Array.from(excludeIds || []))
-        .map(s => String(s).trim())
-        .filter(Boolean)
-    );
+    const excludeSet = new Set(parseExcludeIds(excludeIds));
 
-    const cached = await getCachedTrending(type, limitNum, { animeFormat: activeAnimeFormat, page: pageNum, genre, sort: 'release_desc', excludeIds });
-    if (cached.length >= limitNum) {
-      const finalOut = stripHeavyListFields(await this.resolveSeriesSeasons(this.applySorting(this.deduplicateEntities(cached), sort)));
+    const cached = await getCachedTrending(type, limitNum + 15, {
+      animeFormat: activeAnimeFormat,
+      page: (hasExcludes || hasCursor) ? 1 : pageNum,
+      offset: offsetNum,
+      genre,
+      sort: 'release_desc',
+      excludeIds,
+      cursor,
+      excludeCatalogUserId
+    });
+    const dedupedAfter = this.deduplicateEntities(cached);
+    if (dedupedAfter.length >= limitNum) {
+      const finalOut = stripHeavyListFields(await this.resolveSeriesSeasons(this.applySorting(dedupedAfter.slice(0, limitNum), sort)));
       this._setCachedResponse(cacheKey, finalOut);
       return finalOut;
     }
@@ -1017,7 +1089,10 @@ export class ProviderOrchestrator {
     }
 
     let combined = this.deduplicateEntities([...cached, ...filtered]);
-    if (excludeSet.size > 0) {
+    if (cursorObj) {
+      combined = combined.filter(item => isItemAfterCursor(item, cursorObj));
+    }
+    if (excludeSet.size > 0 || cursorObj) {
       combined = combined.filter(item => !excludeSet.has(item.id) && !excludeSet.has(item.canonicalId));
       const sorted = this.applySorting(combined, sort);
       const finalOut = stripHeavyListFields(await this.resolveSeriesSeasons(sorted.slice(0, limitNum)));

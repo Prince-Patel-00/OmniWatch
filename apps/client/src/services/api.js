@@ -170,7 +170,17 @@ export async function getTrendingMedia(
   return res.json();
 }
 
-export async function getUpcomingMedia(type = 'All', sort = 'release_desc', animeFormat = 'All', page = 1, limit = 24, genre = 'All', excludeIds = '') {
+export async function getUpcomingMedia(
+  type = 'All',
+  sort = 'release_desc',
+  animeFormat = 'All',
+  page = 1,
+  limit = 24,
+  genre = 'All',
+  excludeIds = '',
+  cursor = '',
+  hideInCatalog = false
+) {
   const q = new URLSearchParams();
   if (type && type !== 'All') q.set('type', type);
   if (sort) q.set('sort', sort);
@@ -178,13 +188,41 @@ export async function getUpcomingMedia(type = 'All', sort = 'release_desc', anim
   if (genre && genre !== 'All') q.set('genre', genre);
   if (page) q.set('page', page);
   if (limit) q.set('limit', limit);
-  if (excludeIds) q.set('excludeIds', excludeIds);
-  const res = await fetch(`${BASE_GLOBAL}/upcoming?${q.toString()}`);
+  if (cursor) {
+    q.set('cursor', cursor);
+  } else if (excludeIds) {
+    q.set('excludeIds', excludeIds);
+  }
+  const headers = {};
+  if (hideInCatalog) {
+    q.set('hideInCatalog', 'true');
+    const token = getStoredToken();
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+  }
+  const res = await fetch(`${BASE_GLOBAL}/upcoming?${q.toString()}`, { headers });
   if (!res.ok) throw new Error(`Failed to fetch upcoming media: ${res.statusText}`);
   return res.json();
 }
 
 export async function searchGlobalMedia(query, params = {}) {
+  const excludeStr = String(params.excludeIds || '');
+  const headers = {};
+  if (params.hideInCatalog) {
+    const token = getStoredToken();
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+  }
+
+  // Use POST body automatically when excludeIds grows large so GET URL never hits HTTP 431
+  if (excludeStr.length > 2000) {
+    const res = await fetch(`${BASE_GLOBAL}/search`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...headers },
+      body: JSON.stringify({ q: query || '', ...params })
+    });
+    if (!res.ok) throw new Error(`Failed to search media: ${res.statusText}`);
+    return res.json();
+  }
+
   const q = new URLSearchParams();
   if (query) q.set('q', query);
   if (params.character) q.set('character', params.character);
@@ -199,9 +237,10 @@ export async function searchGlobalMedia(query, params = {}) {
   }
   if (params.page) q.set('page', params.page);
   if (params.limit) q.set('limit', params.limit);
-  if (params.excludeIds) q.set('excludeIds', params.excludeIds);
+  if (excludeStr) q.set('excludeIds', excludeStr);
+  if (params.hideInCatalog) q.set('hideInCatalog', 'true');
 
-  const res = await fetch(`${BASE_GLOBAL}/search?${q.toString()}`);
+  const res = await fetch(`${BASE_GLOBAL}/search?${q.toString()}`, { headers });
   if (!res.ok) throw new Error(`Failed to search media: ${res.statusText}`);
   return res.json();
 }

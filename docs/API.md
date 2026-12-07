@@ -16,8 +16,8 @@ Base URL: `/api` (proxied to `http://localhost:5000` in dev; handled by `api/ind
 - `GET /api/global/trending`
   - Query params: `type` (`All|Anime|Movie|Series`), `sort` (`popularity_desc|rating_desc|release_desc|year_desc|title_asc`), `animeFormat`, `format`, `genre`, `character`, `page`, `limit` (`1..100`, default `25`), `cursor` (opaque `base64url`), `excludeIds`, `hideInCatalog` (`true` + optional `Bearer` token).
   - Returns `{ success, data, count, page, limit, hasMore, nextCursor }`.
-- `GET /api/global/upcoming` — Upcoming releases (`page`, `limit`, `type`, `sort`, `animeFormat`, `genre`, `excludeIds`).
-- `GET /api/global/search` — Multi-provider search (`q`, `character`, `searchMode`, `mainCharOnly`, `type`, `genre`, `year`, `sort`, `animeFormat`, `page`, `limit`, `excludeIds`).
+- `GET /api/global/upcoming` — Upcoming releases (`page`, `limit`, `type`, `sort`, `animeFormat`, `genre`, `cursor`, `excludeIds`, `hideInCatalog`). Returns `nextCursor`.
+- `GET|POST /api/global/search` — Multi-provider search (`q`, `character`, `searchMode`, `mainCharOnly`, `type`, `genre`, `year`, `sort`, `animeFormat`, `page`, `limit`, `cursor`, `excludeIds`, `hideInCatalog`). Client switches to `POST` automatically when `excludeIds` exceeds `2000` chars.
 - `GET /api/global/characters` — Lead characters list (`type`, `search`, `limit`).
 - `GET /api/global/media/:id` — Full canonical title details, episodes, mirrors, trailers, watch providers.
 - `POST /api/global/media/:id/refresh` — Force-refreshes cached title details from upstream providers.

@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 import { generateDefaultMirrors, DEFAULT_MIRROR_REGISTRY } from '@omniwatch/shared';
 import * as neonDB from './db_neon.js';
 import { hashPassword, DEFAULT_USER_ID, DEFAULT_USER_EMAIL } from './auth.js';
-import { decodeCursor, parseExcludeIds, safeJsonParse, isSubsequentSeasonTitle, hydrateSummaryRow } from './dbShared.js';
+import { decodeCursor, parseExcludeIds, safeJsonParse, isSubsequentSeasonTitle, hydrateSummaryRow, appendSqliteKeysetAndSort } from './dbShared.js';
 export { isSubsequentSeasonTitle };
 
 const require = createRequire(import.meta.url);
@@ -994,7 +994,7 @@ export function updateMediaTotalSeasons(canonicalId, totalSeasons) {
 
 export function searchCachedMedia(query, opts = {}) {
   if (isNeon()) return neonDB.searchCachedMedia(query, opts);
-  const { type = 'All', genre = 'All', sort = 'popularity_desc', limit = 24, page = 1, animeFormat = 'All', format = 'All', character = null, searchMode = 'all', mainCharOnly = false } = opts;
+  const { type = 'All', genre = 'All', sort = 'popularity_desc', limit = 24, page = 1, animeFormat = 'All', format = 'All', character = null, searchMode = 'all', mainCharOnly = false, cursor = '', excludeCatalogUserId = '' } = opts;
   const db = getDB();
   let sql = 'SELECT * FROM cached_media WHERE 1=1';
   const params = [];
@@ -1043,34 +1043,28 @@ export function searchCachedMedia(query, opts = {}) {
     params.push(`%"${genre}"%`);
   }
 
-  const excludeList = (typeof opts.excludeIds === 'string' ? opts.excludeIds.split(',') : Array.from(opts.excludeIds || [])).map(s => String(s).trim()).filter(Boolean);
+  const excludeList = parseExcludeIds(opts.excludeIds);
   if (excludeList.length > 0) {
     const placeholders = excludeList.map(() => '?').join(',');
     sql += ` AND id NOT IN (${placeholders})`;
     params.push(...excludeList);
   }
 
-  switch (sort) {
-    case 'rating_desc':
-      sql += ' ORDER BY rating DESC NULLS LAST, popularity_score DESC';
-      break;
-    case 'release_desc':
-      sql += ' ORDER BY release_year DESC NULLS LAST, release_date DESC NULLS LAST';
-      break;
-    case 'title_asc':
-      sql += ' ORDER BY title ASC';
-      break;
-    case 'popularity_desc':
-    default:
-      sql += ' ORDER BY popularity_score DESC, rating DESC';
-      break;
+  if (excludeCatalogUserId) {
+    sql += ' AND NOT EXISTS (SELECT 1 FROM catalog_items c WHERE c.user_id = ? AND c.canonical_id = cached_media.id)';
+    params.push(String(excludeCatalogUserId));
   }
+
+  const cursorObj = decodeCursor(cursor, sort);
+  sql = appendSqliteKeysetAndSort(sql, params, sort, cursorObj);
 
   const pageNum = Math.max(1, parseInt(page, 10) || 1);
   const limitNum = Math.max(1, parseInt(limit, 10) || 24);
-  const offset = opts.offset !== undefined
-    ? Math.max(0, parseInt(opts.offset, 10) || 0)
-    : (excludeList.length > 0 ? 0 : (pageNum - 1) * limitNum);
+  const offset = cursorObj
+    ? 0
+    : (opts.offset !== undefined
+      ? Math.max(0, parseInt(opts.offset, 10) || 0)
+      : (excludeList.length > 0 ? 0 : (pageNum - 1) * limitNum));
   sql += ' LIMIT ? OFFSET ?';
   params.push(limitNum, offset);
 
@@ -1164,42 +1158,7 @@ export function getCachedTrending(type = 'All', limit = 24, opts = {}) {
   }
 
   const cursorObj = decodeCursor(cursor, sort);
-  if (cursorObj) {
-    if (cursorObj.sort === 'rating_desc') {
-      const v = cursorObj.v !== null && Number.isFinite(Number(cursorObj.v)) ? Number(cursorObj.v) : -1;
-      sql += ' AND (COALESCE(rating, -1) < ? OR (COALESCE(rating, -1) = ? AND id > ?))';
-      params.push(v, v, cursorObj.id);
-    } else if (cursorObj.sort === 'release_desc') {
-      const v = cursorObj.v !== null && Number.isFinite(Number(cursorObj.v)) ? Math.trunc(Number(cursorObj.v)) : -1;
-      sql += ' AND (COALESCE(release_year, -1) < ? OR (COALESCE(release_year, -1) = ? AND id > ?))';
-      params.push(v, v, cursorObj.id);
-    } else if (cursorObj.sort === 'title_asc') {
-      const v = String(cursorObj.v ?? '');
-      sql += ' AND (title > ? OR (title = ? AND id > ?))';
-      params.push(v, v, cursorObj.id);
-    } else {
-      const v = cursorObj.v !== null && Number.isFinite(Number(cursorObj.v)) ? Number(cursorObj.v) : -1;
-      sql += ' AND (COALESCE(popularity_score, -1) < ? OR (COALESCE(popularity_score, -1) = ? AND id > ?))';
-      params.push(v, v, cursorObj.id);
-    }
-  }
-
-  switch (sort) {
-    case 'rating_desc':
-      sql += ' ORDER BY rating DESC NULLS LAST, id ASC';
-      break;
-    case 'release_desc':
-    case 'year_desc':
-      sql += ' ORDER BY release_year DESC NULLS LAST, id ASC';
-      break;
-    case 'title_asc':
-      sql += ' ORDER BY title ASC, id ASC';
-      break;
-    case 'popularity_desc':
-    default:
-      sql += ' ORDER BY popularity_score DESC NULLS LAST, id ASC';
-      break;
-  }
+  sql = appendSqliteKeysetAndSort(sql, params, sort, cursorObj);
 
   const pageNum = Math.max(1, parseInt(page, 10) || 1);
   const limitNum = Math.max(1, parseInt(limit, 10) || 24);

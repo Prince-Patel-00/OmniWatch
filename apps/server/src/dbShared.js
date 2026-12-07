@@ -80,6 +80,63 @@ export function decodeCursor(cursorStr, expectedSort = 'popularity_desc') {
   }
 }
 
+export function isItemAfterCursor(item, cursorObj) {
+  if (!cursorObj || !item || !item.id) return true;
+  const itemId = String(item.id);
+  if (cursorObj.sort === 'title_asc') {
+    const a = String(item.title ?? '');
+    const b = String(cursorObj.v ?? '');
+    return a > b || (a === b && itemId > cursorObj.id);
+  }
+  const raw = cursorObj.sort === 'rating_desc'
+    ? item.rating
+    : (cursorObj.sort === 'release_desc' ? (item.releaseYear ?? item.release_year) : (item.popularityScore ?? item.popularity_score));
+  const a = raw !== null && raw !== undefined && Number.isFinite(Number(raw)) ? Number(raw) : -1;
+  const b = cursorObj.v !== null && cursorObj.v !== undefined && Number.isFinite(Number(cursorObj.v)) ? Number(cursorObj.v) : -1;
+  return a < b || (a === b && itemId > cursorObj.id);
+}
+
+export function appendSqliteKeysetAndSort(sql, params, sort = 'popularity_desc', cursorObj = null) {
+  if (cursorObj) {
+    if (cursorObj.sort === 'rating_desc') {
+      const v = cursorObj.v !== null && Number.isFinite(Number(cursorObj.v)) ? Number(cursorObj.v) : -1;
+      sql += ' AND (COALESCE(rating, -1) < ? OR (COALESCE(rating, -1) = ? AND id > ?))';
+      params.push(v, v, cursorObj.id);
+    } else if (cursorObj.sort === 'release_desc') {
+      const v = cursorObj.v !== null && Number.isFinite(Number(cursorObj.v)) ? Math.trunc(Number(cursorObj.v)) : -1;
+      sql += ' AND (COALESCE(release_year, -1) < ? OR (COALESCE(release_year, -1) = ? AND id > ?))';
+      params.push(v, v, cursorObj.id);
+    } else if (cursorObj.sort === 'title_asc') {
+      const v = String(cursorObj.v ?? '');
+      sql += ' AND (title > ? OR (title = ? AND id > ?))';
+      params.push(v, v, cursorObj.id);
+    } else {
+      const v = cursorObj.v !== null && Number.isFinite(Number(cursorObj.v)) ? Number(cursorObj.v) : -1;
+      sql += ' AND (COALESCE(popularity_score, -1) < ? OR (COALESCE(popularity_score, -1) = ? AND id > ?))';
+      params.push(v, v, cursorObj.id);
+    }
+  }
+
+  switch (sort) {
+    case 'rating_desc':
+      sql += ' ORDER BY rating DESC NULLS LAST, id ASC';
+      break;
+    case 'release_desc':
+    case 'year_desc':
+      sql += ' ORDER BY release_year DESC NULLS LAST, id ASC';
+      break;
+    case 'title_asc':
+      sql += ' ORDER BY title ASC, id ASC';
+      break;
+    case 'popularity_desc':
+    default:
+      sql += ' ORDER BY popularity_score DESC NULLS LAST, id ASC';
+      break;
+  }
+
+  return sql;
+}
+
 export function hydrateSummaryRow(row) {
   const cast = safeJsonParse(row.cast_json, []);
   const mains = Array.isArray(cast) ? cast.filter(c => c.role === 'MAIN') : [];

@@ -86,9 +86,23 @@ router.get('/trending', async (req, res) => {
 // GET /api/global/upcoming
 router.get('/upcoming', async (req, res) => {
   try {
-    const { type = 'All', sort = 'release_desc', animeFormat = 'All', format = 'All', page = 1, limit = 25, genre = 'All', excludeIds = '' } = req.query;
+    const {
+      type = 'All',
+      sort = 'release_desc',
+      animeFormat = 'All',
+      format = 'All',
+      page = 1,
+      limit = 25,
+      genre = 'All',
+      excludeIds = '',
+      cursor = '',
+      hideInCatalog = ''
+    } = req.query;
     const pageNum = Math.max(1, parseInt(page, 10) || 1);
     const limitNum = Math.max(1, Math.min(100, parseInt(limit, 10) || 25));
+    const excludeCatalogUserId = (hideInCatalog === 'true' || hideInCatalog === '1')
+      ? resolveOptionalUserId(req)
+      : '';
     const items = await orchestrator.getUpcoming({
       type,
       sort,
@@ -96,15 +110,23 @@ router.get('/upcoming', async (req, res) => {
       page: pageNum,
       limit: limitNum,
       genre,
-      excludeIds
+      excludeIds,
+      cursor,
+      excludeCatalogUserId
     });
+    const hasMore = items.length >= limitNum;
+    const nextCursor = hasMore && items.length > 0
+      ? encodeCursor({ sort: 'release_desc', item: items[items.length - 1] })
+      : null;
+
     res.json({
       success: true,
       data: items,
       count: items.length,
       page: pageNum,
       limit: limitNum,
-      hasMore: items.length >= limitNum
+      hasMore,
+      nextCursor
     });
   } catch (err) {
     console.error('Error fetching upcoming:', err);
@@ -112,12 +134,31 @@ router.get('/upcoming', async (req, res) => {
   }
 });
 
-// GET /api/global/search
-router.get('/search', async (req, res) => {
+async function handleGlobalSearch(req, res) {
   try {
-    const { q = '', type = 'All', genre = 'All', year = null, sort = 'popularity_desc', animeFormat = 'All', format = 'All', page = 1, limit = 25, character = '', searchMode = 'all', mainCharOnly = false, excludeIds = '' } = req.query;
+    const merged = { ...(req.query || {}), ...(req.body || {}) };
+    const {
+      q = '',
+      type = 'All',
+      genre = 'All',
+      year = null,
+      sort = 'popularity_desc',
+      animeFormat = 'All',
+      format = 'All',
+      page = 1,
+      limit = 25,
+      character = '',
+      searchMode = 'all',
+      mainCharOnly = false,
+      excludeIds = '',
+      cursor = '',
+      hideInCatalog = ''
+    } = merged;
     const pageNum = Math.max(1, parseInt(page, 10) || 1);
     const limitNum = Math.max(1, Math.min(100, parseInt(limit, 10) || 25));
+    const excludeCatalogUserId = (hideInCatalog === 'true' || hideInCatalog === '1' || hideInCatalog === true)
+      ? resolveOptionalUserId(req)
+      : '';
     const items = await orchestrator.search(q, {
       type,
       genre,
@@ -129,21 +170,28 @@ router.get('/search', async (req, res) => {
       character,
       searchMode,
       mainCharOnly: mainCharOnly === 'true' || mainCharOnly === true,
-      excludeIds
+      excludeIds,
+      cursor,
+      excludeCatalogUserId
     });
+    const hasMore = items.length >= limitNum;
     res.json({
       success: true,
       data: items,
       count: items.length,
       page: pageNum,
       limit: limitNum,
-      hasMore: items.length >= limitNum
+      hasMore
     });
   } catch (err) {
     console.error('Error in search:', err);
     res.status(500).json({ success: false, error: err.message });
   }
-});
+}
+
+// GET & POST /api/global/search (POST supports arbitrarily large excludeIds lists without HTTP 431)
+router.get('/search', handleGlobalSearch);
+router.post('/search', handleGlobalSearch);
 
 // GET /api/global/characters (Discover leading and popular characters)
 router.get('/characters', async (req, res) => {

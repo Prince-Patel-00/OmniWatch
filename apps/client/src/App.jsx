@@ -267,6 +267,10 @@ export default function App() {
         const hasCharFilter = Boolean(activeCharacter) || (searchMode === 'character' && hasSearch);
         const characterTerm = activeCharacter || (searchMode === 'character' ? debouncedSearch : '');
 
+        const shouldHideServer = Boolean(hideInCatalog && getStoredToken());
+        const activeCursor = currentPage > 1 ? (cursorMapRef.current.get(currentPage) || '') : '';
+        const effectiveExclude = activeCursor ? '' : excludeIdsParam;
+
         if (hasSearch || hasCharFilter) {
           const effectiveSearch = hasSearch ? debouncedSearch : characterTerm;
           res = await searchGlobalMedia(effectiveSearch, {
@@ -279,16 +283,24 @@ export default function App() {
             mainCharOnly: Boolean(activeCharacter || searchMode === 'character'),
             page: currentPage,
             limit: pageSize,
-            excludeIds: excludeIdsParam
+            excludeIds: excludeIdsParam,
+            hideInCatalog: shouldHideServer
           });
         } else if (globalTab === 'upcoming') {
-          res = await getUpcomingMedia(activeType, globalSort, activeAnimeFormat, currentPage, pageSize, activeGenre, excludeIdsParam);
+          res = await getUpcomingMedia(
+            activeType,
+            globalSort,
+            activeAnimeFormat,
+            currentPage,
+            pageSize,
+            activeGenre,
+            effectiveExclude,
+            activeCursor,
+            shouldHideServer
+          );
         } else if (globalTab === 'for_you') {
           res = await getCatalogRecommendations();
         } else {
-          const activeCursor = currentPage > 1 ? (cursorMapRef.current.get(currentPage) || '') : '';
-          const effectiveExclude = activeCursor ? '' : excludeIdsParam;
-          const shouldHideServer = Boolean(hideInCatalog && getStoredToken());
           res = await getTrendingMedia(
             activeType,
             globalSort,

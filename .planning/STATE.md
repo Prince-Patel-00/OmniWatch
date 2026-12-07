@@ -1,8 +1,8 @@
 # STATE.md — OmniWatch Project State
 
 **Current Milestone:** v2.7 Performance, Keyset Scalability & Architecture Hardening  
-**Status:** Milestone Complete (100% Verified)  
-**Active Phase:** All Phases Completed (Phases 5–8)  
+**Status:** Archived & Shipped (100% Verified)  
+**Active Phase:** None (Ready for next milestone via `/gsd-new-milestone`)  
 **Date:** 2026-12-07
 
 ## Progress Overview
@@ -15,6 +15,6 @@
 | Phase 8 | MediaDetailModal Modular Decomposition & Final Verification | ✅ Complete (Verified) |
 
 ## Session Continuity
-- Total automated tests passing: `120 / 120` (`npm test` against SQLite server).
-- Production Build: `npm run build` succeeded in `4.57s` (`1910` modules).
-- Neon PostgreSQL verified live for keyset cursor pagination, server-side catalog exclusion, and `warmTrendingCache`.
+- Total automated tests passing: `122 / 122` (`npm test` against SQLite server).
+- Production Build: `npm run build` succeeded in `4.79s` (`1910` modules).
+- Neon PostgreSQL verified live with composite keyset + `pg_trgm` GIN indexes (`0.01 ms` cached `initDB()` fast-path).

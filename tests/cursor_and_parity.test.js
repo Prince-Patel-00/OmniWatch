@@ -106,4 +106,33 @@ describe('OmniWatch Keyset Cursor & Dual-DB Shared Parity Suite', () => {
     const leaked = trendJson.data.filter(x => catIds.has(x.id));
     assert.equal(leaked.length, 0, 'Server-side hideInCatalog=true must omit user catalog items');
   });
+
+  it('GET /api/global/upcoming returns nextCursor and paginates without duplicates', async () => {
+    const res1 = await fetch(`${SERVER_BASE}/global/upcoming?limit=8`);
+    assert.equal(res1.status, 200);
+    const j1 = await res1.json();
+    assert.equal(j1.success, true);
+    assert.ok(j1.data.length > 0);
+    if (j1.hasMore && j1.nextCursor) {
+      const res2 = await fetch(`${SERVER_BASE}/global/upcoming?limit=8&cursor=${encodeURIComponent(j1.nextCursor)}`);
+      assert.equal(res2.status, 200);
+      const j2 = await res2.json();
+      assert.equal(j2.success, true);
+      const ids1 = new Set(j1.data.map(x => x.id));
+      assert.equal(j2.data.filter(x => ids1.has(x.id)).length, 0);
+    }
+  });
+
+  it('POST /api/global/search supports large excludeIds payload without HTTP 431 URL limit', async () => {
+    const largeExcludeIds = Array.from({ length: 1200 }, (_, i) => `omni_fake_id_${i}`).join(',');
+    const res = await fetch(`${SERVER_BASE}/global/search`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ q: 'a', limit: 10, excludeIds: largeExcludeIds })
+    });
+    assert.equal(res.status, 200);
+    const json = await res.json();
+    assert.equal(json.success, true);
+    assert.ok(Array.isArray(json.data));
+  });
 });

@@ -35,16 +35,17 @@ export async function initDB() {
   schemaInitPromise = (async () => {
     const sql = getSql();
 
-    // Fast path: if schema & default mirror seed already exist, skip 45+ DDL round-trips
+    // Fast path: if schema, keyset indexes & default mirror seed already exist, skip DDL round-trips
     try {
       const check = await sql`
         SELECT
           to_regclass('public.mirror_sources')::text AS ms,
           to_regclass('public.user_sources')::text AS us,
           to_regclass('public.users')::text AS usr,
+          to_regclass('public.idx_cached_media_pop_keyset')::text AS kidx,
           (SELECT COUNT(*)::int FROM mirror_sources) AS mirror_count
       `;
-      if (check?.[0]?.ms && check?.[0]?.us && check?.[0]?.usr && check[0].mirror_count >= DEFAULT_MIRROR_REGISTRY.length) {
+      if (check?.[0]?.ms && check?.[0]?.us && check?.[0]?.usr && check?.[0]?.kidx && check[0].mirror_count >= DEFAULT_MIRROR_REGISTRY.length) {
         schemaInitialized = true;
         return;
       }
@@ -105,6 +106,14 @@ export async function initDB() {
   await sql`CREATE INDEX IF NOT EXISTS idx_cached_media_type ON cached_media(media_type);`;
   await sql`CREATE INDEX IF NOT EXISTS idx_cached_media_title ON cached_media(title);`;
   await sql`CREATE INDEX IF NOT EXISTS idx_cached_media_popularity ON cached_media(popularity_score);`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_cached_media_pop_keyset ON cached_media((COALESCE(popularity_score, -1::double precision)) DESC, id ASC);`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_cached_media_rating_keyset ON cached_media((COALESCE(rating, -1::double precision)) DESC, id ASC);`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_cached_media_year_keyset ON cached_media((COALESCE(release_year, -1)) DESC, id ASC);`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_cached_media_lower_title ON cached_media(LOWER(title) ASC, id ASC);`;
+  try {
+    await sql`CREATE EXTENSION IF NOT EXISTS pg_trgm;`;
+    await sql`CREATE INDEX IF NOT EXISTS idx_cached_media_search_trgm ON cached_media USING gin ((LOWER(COALESCE(title, '') || ' ' || COALESCE(original_title, '') || ' ' || COALESCE(romaji_title, '') || ' ' || COALESCE(slug, '') || ' ' || COALESCE(cast_json, ''))) gin_trgm_ops);`;
+  } catch (e) {}
 
   await sql`
     CREATE TABLE IF NOT EXISTS media_provider_mappings (
@@ -969,7 +978,9 @@ export async function searchCachedMedia(query, optsOrType = {}) {
     character = null,
     searchMode = 'all',
     mainCharOnly = false,
-    excludeIds = ''
+    excludeIds = '',
+    cursor = '',
+    excludeCatalogUserId = ''
   } = opts;
 
   const sql = getSql();
@@ -987,15 +998,24 @@ export async function searchCachedMedia(query, optsOrType = {}) {
   const activeFormat = animeFormat !== 'All' ? animeFormat : (format !== 'All' ? format : 'All');
   const formatFilter = (typeParam === 'Anime' && activeFormat !== 'All') ? activeFormat : '';
   const genreFilter = (genre && genre !== 'All') ? genre.trim() : '';
-  const excludeList = (typeof excludeIds === 'string' ? excludeIds.split(',') : Array.from(excludeIds || []))
-    .map(s => String(s).trim())
-    .filter(Boolean);
-  const excludeSet = new Set(excludeList);
+  const catalogExcludeUser = excludeCatalogUserId ? String(excludeCatalogUserId).trim() : '';
+  const excludeList = parseExcludeIds(excludeIds);
+  const cursorObj = decodeCursor(cursor, sort);
+  const hasCursor = Boolean(cursorObj);
+  const cursorSort = cursorObj ? cursorObj.sort : '';
+  const cursorId = cursorObj ? cursorObj.id : '';
+  const cursorNum = cursorObj && (cursorSort === 'popularity_desc' || cursorSort === 'rating_desc') && cursorObj.v !== null && Number.isFinite(Number(cursorObj.v))
+    ? Number(cursorObj.v)
+    : null;
+  const cursorInt = cursorObj && cursorSort === 'release_desc' && cursorObj.v !== null && Number.isFinite(Number(cursorObj.v))
+    ? Math.trunc(Number(cursorObj.v))
+    : null;
+  const cursorText = cursorObj && cursorSort === 'title_asc' ? String(cursorObj.v ?? '') : '';
 
   const pageNum = Math.max(1, parseInt(page, 10) || 1);
   const limitNum = Math.max(1, parseInt(limit, 10) || 24);
-  const offset = excludeSet.size > 0 ? 0 : (pageNum - 1) * limitNum;
-  const sqlLimit = Math.max(offset + limitNum + 50, 250);
+  const offset = (hasCursor || excludeList.length > 0) ? 0 : (pageNum - 1) * limitNum;
+  const sqlLimit = hasCursor ? (limitNum + 35) : Math.max(offset + limitNum + 50, 250);
 
   const t0 = targetChar ? '' : (tokens[0] || '');
   const t1 = targetChar ? '' : (tokens[1] || '');
@@ -1013,6 +1033,10 @@ export async function searchCachedMedia(query, optsOrType = {}) {
       AND (${formatFilter} = '' OR COALESCE(NULLIF(format, ''), 'Series') = ${formatFilter})
       AND (${genreFilter} = '' OR POSITION(LOWER('"' || ${genreFilter} || '"') IN LOWER(COALESCE(genres_json, ''))) > 0)
       AND (CARDINALITY(${excludeList}::text[]) = 0 OR NOT (id = ANY(${excludeList}::text[])))
+      AND (${catalogExcludeUser} = '' OR NOT EXISTS (
+        SELECT 1 FROM catalog_items c
+        WHERE c.user_id = ${catalogExcludeUser} AND c.canonical_id = cached_media.id
+      ))
       AND (${targetChar} = '' OR POSITION(${targetChar} IN LOWER(COALESCE(cast_json, ''))) > 0)
       AND (${t0} = '' OR POSITION(${t0} IN LOWER(COALESCE(title, '') || ' ' || COALESCE(original_title, '') || ' ' || COALESCE(romaji_title, '') || ' ' || COALESCE(slug, '') || ' ' || COALESCE(cast_json, ''))) > 0)
       AND (${t1} = '' OR POSITION(${t1} IN LOWER(COALESCE(title, '') || ' ' || COALESCE(original_title, '') || ' ' || COALESCE(romaji_title, '') || ' ' || COALESCE(slug, '') || ' ' || COALESCE(cast_json, ''))) > 0)
@@ -1021,6 +1045,24 @@ export async function searchCachedMedia(query, optsOrType = {}) {
         media_type = 'Movie' OR format = 'Movie'
         OR title !~* ${SUBSEQUENT_SEASON_PG_REGEX}
       )
+      AND (NOT ${hasCursor} OR (
+        (${cursorSort} = 'rating_desc' AND (
+          (COALESCE(rating, -1::double precision) < COALESCE(${cursorNum}::double precision, -1::double precision))
+          OR (COALESCE(rating, -1::double precision) = COALESCE(${cursorNum}::double precision, -1::double precision) AND id > ${cursorId})
+        ))
+        OR (${cursorSort} = 'release_desc' AND (
+          (COALESCE(release_year, -1) < COALESCE(${cursorInt}, -1))
+          OR (COALESCE(release_year, -1) = COALESCE(${cursorInt}, -1) AND id > ${cursorId})
+        ))
+        OR (${cursorSort} = 'title_asc' AND (
+          (title > ${cursorText})
+          OR (title = ${cursorText} AND id > ${cursorId})
+        ))
+        OR (${cursorSort} = 'popularity_desc' AND (
+          (COALESCE(popularity_score, -1::double precision) < COALESCE(${cursorNum}::double precision, -1::double precision))
+          OR (COALESCE(popularity_score, -1::double precision) = COALESCE(${cursorNum}::double precision, -1::double precision) AND id > ${cursorId})
+        ))
+      ))
     ORDER BY
       CASE WHEN ${sort} = 'rating_desc' THEN rating END DESC NULLS LAST,
       CASE WHEN ${sort} IN ('release_desc', 'year_desc') THEN release_year END DESC NULLS LAST,
