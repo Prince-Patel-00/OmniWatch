@@ -75,8 +75,11 @@ router.get('/', async (req, res) => {
 // GET /api/catalog/characters
 router.get('/characters', async (req, res) => {
   try {
+    if (!req.userId) {
+      return res.json({ success: true, data: [] });
+    }
     const { limit = 25 } = req.query;
-    const characters = await getCatalogCharacters({ limit: parseInt(limit, 10) || 25 });
+    const characters = await getCatalogCharacters({ limit: parseInt(limit, 10) || 25, userId: req.userId });
     res.json({ success: true, data: characters });
   } catch (err) {
     console.error('Error fetching catalog characters:', err);
@@ -154,10 +157,10 @@ router.get('/check/:canonicalId', async (req, res) => {
   }
 });
 
-// GET /api/catalog/export
+// GET /api/catalog/backup/export
 router.get('/backup/export', requireAuth, async (req, res) => {
   try {
-    const backup = await exportCatalogData();
+    const backup = await exportCatalogData(req.userId);
     res.setHeader('Content-Type', 'application/json');
     res.setHeader('Content-Disposition', `attachment; filename=omniwatch-backup-${Date.now()}.json`);
     res.json(backup);
@@ -167,10 +170,10 @@ router.get('/backup/export', requireAuth, async (req, res) => {
   }
 });
 
-// POST /api/catalog/import
+// POST /api/catalog/backup/import
 router.post('/backup/import', requireAuth, async (req, res) => {
   try {
-    const result = await importCatalogData(req.body);
+    const result = await importCatalogData(req.body, req.userId);
     res.json({ success: true, message: `Successfully restored ${result.importedCount || result.count} items.` });
   } catch (err) {
     console.error('Error importing catalog backup:', err);

@@ -132,14 +132,12 @@ export default function App() {
       return;
     }
     try {
-      const [catRes, statsRes, sysRes] = await Promise.all([
+      const [catRes, statsRes] = await Promise.all([
         getCatalog({}),
-        getCatalogStats(),
-        getSystemStatus()
+        getCatalogStats()
       ]);
       if (catRes.success) setCatalogItems(catRes.data || []);
       if (statsRes.success) setStats(statsRes.data || null);
-      if (sysRes.success) setSystemStatus(sysRes);
     } catch (err) {
       console.error('Error refreshing catalog vault:', err);
     }
@@ -148,6 +146,14 @@ export default function App() {
   useEffect(() => {
     refreshCatalogVault();
   }, [refreshCatalogVault]);
+
+  useEffect(() => {
+    getSystemStatus()
+      .then((sysRes) => {
+        if (sysRes?.success) setSystemStatus(sysRes);
+      })
+      .catch(() => {});
+  }, []);
 
   // Create lookup dictionary: canonicalId -> catalogItem
   const catalogMap = useMemo(() => {
@@ -814,7 +820,7 @@ export default function App() {
         {currentView === 'stats' ? (
           <StatsDashboard
             stats={stats}
-            onSelectMedia={(item) => setSelectedMedia(item)}
+            onSelectMedia={handleOpenDetail}
             onNavigateToCatalog={(status, type, genre) => {
               if (status === 'Want to Watch') {
                 handleViewChange('want_to_watch');

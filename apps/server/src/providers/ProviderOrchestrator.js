@@ -4,12 +4,14 @@ import { KitsuProvider } from './KitsuProvider.js';
 import { TMDBProvider } from './TMDBProvider.js';
 import {
   saveCanonicalMedia,
+  saveCanonicalMediaBatch,
   getCanonicalMedia,
   searchCachedMedia,
   getCachedTrending,
   remapDuplicateCanonicalMedia,
   getDistinctCharacters,
-  isSubsequentSeasonTitle
+  isSubsequentSeasonTitle,
+  updateMediaTotalSeasons
 } from '../db.js';
 import { normalizeTitle } from '@omniwatch/shared';
 
@@ -326,12 +328,46 @@ function calculateRelevance(item, query) {
   return score;
 }
 
+const RESPONSE_CACHE_TTL_MS = 90 * 1000;
+const RESPONSE_CACHE_MAX_ENTRIES = 100;
+
+function stripHeavyListFields(items) {
+  if (!Array.isArray(items)) return [];
+  return items.map((item) => {
+    if (!item) return item;
+    const { episodes, seasons, sources, trailers, watchProviders, relatedMedia, related, ...rest } = item;
+    return rest;
+  });
+}
+
 export class ProviderOrchestrator {
   constructor() {
     this.anilist = new AniListProvider();
     this.tvmaze = new TVMazeProvider();
     this.kitsu = new KitsuProvider();
     this.tmdb = new TMDBProvider();
+    this._responseCache = new Map();
+  }
+
+  _getCachedResponse(key) {
+    const entry = this._responseCache.get(key);
+    if (!entry) return null;
+    if (Date.now() > entry.expiresAt) {
+      this._responseCache.delete(key);
+      return null;
+    }
+    return entry.data;
+  }
+
+  _setCachedResponse(key, data) {
+    if (this._responseCache.size >= RESPONSE_CACHE_MAX_ENTRIES) {
+      const oldestKey = this._responseCache.keys().next().value;
+      if (oldestKey !== undefined) this._responseCache.delete(oldestKey);
+    }
+    this._responseCache.set(key, {
+      data,
+      expiresAt: Date.now() + RESPONSE_CACHE_TTL_MS
+    });
   }
 
   getProviderStatus() {
@@ -358,6 +394,10 @@ export class ProviderOrchestrator {
     }
 
     const cleanQuery = (query || targetChar).trim();
+    const cacheKey = `search:${cleanQuery}:${type}:${genre}:${year || ''}:${sort}:${activeAnimeFormat}:${pageNum}:${limitNum}:${targetChar}:${searchMode}:${mainCharOnly}:${excludeIds}`;
+    const memCached = this._getCachedResponse(cacheKey);
+    if (memCached) return memCached;
+
     const qLower = cleanQuery.toLowerCase();
     const expandedQuery = ACRONYM_MAP[qLower] || ACRONYM_MAP[cleanQuery.replace(/[^a-z0-9]/gi, '').toLowerCase()] || cleanQuery;
 
@@ -516,13 +556,11 @@ export class ProviderOrchestrator {
     // 3. Deduplicate and merge entities across all providers
     const mergedResults = this.deduplicateEntities([...cachedHits, ...rawResults]);
 
-    // 4. Save newly discovered items to SQLite cache in background
-    for (const item of mergedResults) {
-      try {
-        await saveCanonicalMedia(item);
-      } catch (err) {
-        console.error('Failed to cache canonical item:', err.message);
-      }
+    // 4. Batch-save newly discovered items to DB cache
+    try {
+      await saveCanonicalMediaBatch(mergedResults);
+    } catch (err) {
+      console.error('Failed to batch-cache canonical items:', err.message);
     }
 
     // 5. Apply filters
@@ -586,37 +624,42 @@ export class ProviderOrchestrator {
 
     if (excludeSet.size > 0) {
       filtered = filtered.filter(item => !excludeSet.has(item.id) && !excludeSet.has(item.canonicalId));
-      const paged = filtered.slice(0, limitNum);
-      return await this.resolveSeriesSeasons(paged);
+      const paged = await this.resolveSeriesSeasons(filtered.slice(0, limitNum));
+      const finalOut = stripHeavyListFields(paged);
+      this._setCachedResponse(cacheKey, finalOut);
+      return finalOut;
     }
 
     const startIndex = (pageNum - 1) * limitNum;
     const endIndex = startIndex + limitNum;
-    const paged = filtered.slice(startIndex, endIndex);
-    return await this.resolveSeriesSeasons(paged);
+    const paged = await this.resolveSeriesSeasons(filtered.slice(startIndex, endIndex));
+    const finalOut = stripHeavyListFields(paged);
+    this._setCachedResponse(cacheKey, finalOut);
+    return finalOut;
   }
 
   /**
-   * Resolve and hydrate accurate multi-season counts for Series from TVMaze
+   * Resolve and hydrate accurate multi-season counts for TV Series from TVMaze
    */
   async resolveSeriesSeasons(items) {
     if (!Array.isArray(items) || items.length === 0) return items;
 
     const seriesNeedingSeasons = items.filter(item => {
       if (!item || !item.id) return false;
-      const isSeries = item.mediaType === 'Series' || (item.mediaType === 'Anime' && item.format !== 'Movie' && !item.isMovie);
+      // Only query TVMaze for TV Series (AniList already calculates anime franchise seasons)
+      const isSeries = item.mediaType === 'Series' && !item.id.startsWith('omni_ani_') && !item.id.startsWith('omni_kitsu_');
       return isSeries && (item.totalSeasons || 1) <= 1 && (!item.seasons || item.seasons.length <= 1);
     });
 
     if (seriesNeedingSeasons.length === 0) return items;
 
-    const batch = seriesNeedingSeasons.slice(0, 15);
+    const batch = seriesNeedingSeasons.slice(0, 6);
     await Promise.allSettled(batch.map(async (item) => {
       try {
         let seasonCount = null;
         if (item.id.startsWith('omni_tv_')) {
           const tvId = item.id.replace('omni_tv_', '');
-          const res = await fetch(`https://api.tvmaze.com/shows/${tvId}?embed=seasons`, { signal: AbortSignal.timeout(3000) });
+          const res = await fetch(`https://api.tvmaze.com/shows/${tvId}?embed=seasons`, { signal: AbortSignal.timeout(2000) });
           if (res.ok) {
             const data = await res.json();
             if (Array.isArray(data._embedded?.seasons)) {
@@ -631,7 +674,7 @@ export class ProviderOrchestrator {
             const match = hits.find(h => (h.title || '').toLowerCase() === cleanQ) || hits[0];
             if (match) {
               const tvId = match.id.replace('omni_tv_', '');
-              const detailRes = await fetch(`https://api.tvmaze.com/shows/${tvId}?embed=seasons`, { signal: AbortSignal.timeout(3000) });
+              const detailRes = await fetch(`https://api.tvmaze.com/shows/${tvId}?embed=seasons`, { signal: AbortSignal.timeout(2000) });
               if (detailRes.ok) {
                 const detail = await detailRes.json();
                 if (Array.isArray(detail._embedded?.seasons)) {
@@ -645,8 +688,7 @@ export class ProviderOrchestrator {
         if (seasonCount && seasonCount > 1) {
           item.totalSeasons = Math.max(item.totalSeasons || 1, seasonCount);
           try {
-            const { getDB } = await import('../db.js');
-            getDB().prepare('UPDATE cached_media SET total_seasons = MAX(total_seasons, ?) WHERE id = ?').run(seasonCount, item.id);
+            await updateMediaTotalSeasons(item.id, seasonCount);
           } catch (e) {}
         }
       } catch (e) {}
@@ -738,12 +780,18 @@ export class ProviderOrchestrator {
     const activeAnimeFormat = animeFormat !== 'All' ? animeFormat : (format !== 'All' ? format : 'All');
     const pageNum = Math.max(1, parseInt(page, 10) || 1);
     const limitNum = Math.max(1, parseInt(limit, 10) || 24);
+    const cacheKey = `trending:${type}:${sort}:${activeAnimeFormat}:${pageNum}:${limitNum}:${genre}:${excludeIds}`;
+    const memCached = this._getCachedResponse(cacheKey);
+    if (memCached) return memCached;
 
-    // If cache already has enough items for this page, return without upstream calls to avoid ranking shifts
+    // Single DB query: if cache already has enough items for this page, slice directly without a 2nd DB call
     const cachedBefore = await getCachedTrending(type, limitNum * pageNum + 10, { animeFormat: activeAnimeFormat, page: 1, genre, sort, excludeIds });
     if (cachedBefore.length >= pageNum * limitNum) {
-      const paged = await getCachedTrending(type, limitNum, { animeFormat: activeAnimeFormat, page: pageNum, genre, sort, excludeIds });
-      return this.applySorting(this.deduplicateEntities(paged), sort);
+      const start = excludeIds ? 0 : (pageNum - 1) * limitNum;
+      const paged = cachedBefore.slice(start, start + limitNum);
+      const finalOut = stripHeavyListFields(this.applySorting(this.deduplicateEntities(paged), sort));
+      this._setCachedResponse(cacheKey, finalOut);
+      return finalOut;
     }
 
     const upstreamLimit = Math.max(limitNum + 10, 30);
@@ -773,11 +821,9 @@ export class ProviderOrchestrator {
 
     const merged = this.deduplicateEntities(rawResults);
 
-    for (const item of merged) {
-      try {
-        await saveCanonicalMedia(item);
-      } catch (e) {}
-    }
+    try {
+      await saveCanonicalMediaBatch(merged);
+    } catch (e) {}
 
     const excludeSet = new Set(
       (typeof excludeIds === 'string' ? excludeIds.split(',') : Array.from(excludeIds || []))
@@ -785,10 +831,13 @@ export class ProviderOrchestrator {
         .filter(Boolean)
     );
 
-    // Use canonical SQLite cache with strict non-overlapping LIMIT ? OFFSET ?
+    // Use canonical cache with strict non-overlapping LIMIT ? OFFSET ?
     const cached = await getCachedTrending(type, limitNum, { animeFormat: activeAnimeFormat, page: pageNum, genre, sort, excludeIds });
     if (cached.length >= limitNum) {
-      return await this.resolveSeriesSeasons(this.applySorting(this.deduplicateEntities(cached), sort));
+      const resolved = await this.resolveSeriesSeasons(this.applySorting(this.deduplicateEntities(cached), sort));
+      const finalOut = stripHeavyListFields(resolved);
+      this._setCachedResponse(cacheKey, finalOut);
+      return finalOut;
     }
 
     let filtered = merged;
@@ -811,13 +860,17 @@ export class ProviderOrchestrator {
     if (excludeSet.size > 0) {
       combined = combined.filter(item => !excludeSet.has(item.id) && !excludeSet.has(item.canonicalId));
       const sorted = this.applySorting(combined, sort);
-      return await this.resolveSeriesSeasons(sorted.slice(0, limitNum));
+      const finalOut = stripHeavyListFields(await this.resolveSeriesSeasons(sorted.slice(0, limitNum)));
+      this._setCachedResponse(cacheKey, finalOut);
+      return finalOut;
     }
 
     const sorted = this.applySorting(combined, sort);
     const startIndex = (pageNum - 1) * limitNum;
     const endIndex = startIndex + limitNum;
-    return await this.resolveSeriesSeasons(sorted.slice(startIndex, endIndex));
+    const finalOut = stripHeavyListFields(await this.resolveSeriesSeasons(sorted.slice(startIndex, endIndex)));
+    this._setCachedResponse(cacheKey, finalOut);
+    return finalOut;
   }
 
   /**
@@ -827,6 +880,10 @@ export class ProviderOrchestrator {
     const activeAnimeFormat = animeFormat !== 'All' ? animeFormat : (format !== 'All' ? format : 'All');
     const pageNum = Math.max(1, parseInt(page, 10) || 1);
     const limitNum = Math.max(1, parseInt(limit, 10) || 24);
+    const cacheKey = `upcoming:${type}:${sort}:${activeAnimeFormat}:${pageNum}:${limitNum}:${genre}:${excludeIds}`;
+    const memCached = this._getCachedResponse(cacheKey);
+    if (memCached) return memCached;
+
     const upstreamLimit = Math.max(limitNum + 10, 30);
     const promises = [];
 
@@ -849,11 +906,9 @@ export class ProviderOrchestrator {
     }
 
     const merged = this.deduplicateEntities(rawResults);
-    for (const item of merged) {
-      try {
-        await saveCanonicalMedia(item);
-      } catch (e) {}
-    }
+    try {
+      await saveCanonicalMediaBatch(merged);
+    } catch (e) {}
 
     const excludeSet = new Set(
       (typeof excludeIds === 'string' ? excludeIds.split(',') : Array.from(excludeIds || []))
@@ -861,10 +916,11 @@ export class ProviderOrchestrator {
         .filter(Boolean)
     );
 
-    // Use canonical SQLite cache with strict non-overlapping LIMIT ? OFFSET ?
     const cached = await getCachedTrending(type, limitNum, { animeFormat: activeAnimeFormat, page: pageNum, genre, sort: 'release_desc', excludeIds });
     if (cached.length >= limitNum) {
-      return await this.resolveSeriesSeasons(this.applySorting(this.deduplicateEntities(cached), sort));
+      const finalOut = stripHeavyListFields(await this.resolveSeriesSeasons(this.applySorting(this.deduplicateEntities(cached), sort)));
+      this._setCachedResponse(cacheKey, finalOut);
+      return finalOut;
     }
 
     let filtered = merged;
@@ -887,13 +943,17 @@ export class ProviderOrchestrator {
     if (excludeSet.size > 0) {
       combined = combined.filter(item => !excludeSet.has(item.id) && !excludeSet.has(item.canonicalId));
       const sorted = this.applySorting(combined, sort);
-      return await this.resolveSeriesSeasons(sorted.slice(0, limitNum));
+      const finalOut = stripHeavyListFields(await this.resolveSeriesSeasons(sorted.slice(0, limitNum)));
+      this._setCachedResponse(cacheKey, finalOut);
+      return finalOut;
     }
 
     const sorted = this.applySorting(combined, sort);
     const startIndex = (pageNum - 1) * limitNum;
     const endIndex = startIndex + limitNum;
-    return await this.resolveSeriesSeasons(sorted.slice(startIndex, endIndex));
+    const finalOut = stripHeavyListFields(await this.resolveSeriesSeasons(sorted.slice(startIndex, endIndex)));
+    this._setCachedResponse(cacheKey, finalOut);
+    return finalOut;
   }
 
   /**

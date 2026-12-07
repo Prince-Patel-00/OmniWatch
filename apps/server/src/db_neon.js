@@ -4,6 +4,13 @@ import { hashPassword, DEFAULT_USER_ID, DEFAULT_USER_EMAIL } from './auth.js';
 
 let sqlClient = null;
 let schemaInitialized = false;
+let schemaInitPromise = null;
+let mirrorCache = { data: null, expiresAt: 0 };
+const MIRROR_CACHE_TTL_MS = 60 * 1000;
+
+function invalidateMirrorCache() {
+  mirrorCache = { data: null, expiresAt: 0 };
+}
 
 function getSql() {
   const dbUrl = process.env.DATABASE_URL || process.env.POSTGRES_URL;
@@ -20,7 +27,26 @@ export async function initDB() {
   if (schemaInitialized) {
     return;
   }
-  const sql = getSql();
+  if (schemaInitPromise) {
+    return schemaInitPromise;
+  }
+  schemaInitPromise = (async () => {
+    const sql = getSql();
+
+    // Fast path: if schema & default mirror seed already exist, skip 45+ DDL round-trips
+    try {
+      const check = await sql`
+        SELECT
+          to_regclass('public.mirror_sources')::text AS ms,
+          to_regclass('public.user_sources')::text AS us,
+          to_regclass('public.users')::text AS usr,
+          (SELECT COUNT(*)::int FROM mirror_sources) AS mirror_count
+      `;
+      if (check?.[0]?.ms && check?.[0]?.us && check?.[0]?.usr && check[0].mirror_count >= DEFAULT_MIRROR_REGISTRY.length) {
+        schemaInitialized = true;
+        return;
+      }
+    } catch (e) {}
 
   // Create tables in PostgreSQL
   await sql`
@@ -270,27 +296,217 @@ export async function initDB() {
     );
   `;
 
-  // Seed default mirror sources
-  for (const m of DEFAULT_MIRROR_REGISTRY) {
-    await sql`
-      INSERT INTO mirror_sources (
-        id, name, category, type, quality, audio, current_domain, candidate_domains,
-        search_template, direct_url_template, status_note, sort_order
-      ) VALUES (
-        ${m.id}, ${m.name}, ${m.category}, ${m.type}, ${m.quality || '1080p HD'},
-        ${m.audio || 'Multi-Audio'}, ${m.currentDomain}, ${JSON.stringify(m.candidateDomains || [m.currentDomain])},
-        ${m.searchTemplate}, ${m.directUrlTemplate || null}, ${m.statusNote || null}, ${m.sortOrder || 0}
-      ) ON CONFLICT (id) DO NOTHING;
-    `;
+  // Seed default mirror sources in a single batched query
+  const mirrorRecords = DEFAULT_MIRROR_REGISTRY.map(m => ({
+    id: m.id,
+    name: m.name,
+    category: m.category,
+    type: m.type,
+    quality: m.quality || '1080p HD',
+    audio: m.audio || 'Multi-Audio',
+    current_domain: m.currentDomain,
+    candidate_domains: JSON.stringify(m.candidateDomains || [m.currentDomain]),
+    search_template: m.searchTemplate,
+    direct_url_template: m.directUrlTemplate || null,
+    status_note: m.statusNote || null,
+    sort_order: m.sortOrder || 0
+  }));
+
+  await sql`
+    INSERT INTO mirror_sources (
+      id, name, category, type, quality, audio, current_domain, candidate_domains,
+      search_template, direct_url_template, status_note, sort_order
+    )
+    SELECT id, name, category, type, quality, audio, current_domain, candidate_domains,
+           search_template, direct_url_template, status_note, sort_order
+    FROM jsonb_to_recordset(${JSON.stringify(mirrorRecords)}::jsonb) AS x(
+      id text, name text, category text, type text, quality text, audio text,
+      current_domain text, candidate_domains text, search_template text,
+      direct_url_template text, status_note text, sort_order int
+    )
+    ON CONFLICT (id) DO NOTHING;
+  `;
+
+  console.log('✅ [Neon PostgreSQL] Database schema initialized successfully');
+  schemaInitialized = true;
+  })();
+
+  try {
+    return await schemaInitPromise;
+  } finally {
+    schemaInitPromise = null;
+  }
+}
+
+function safeJsonParse(raw, fallback = []) {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw);
+  } catch (e) {
+    return fallback;
+  }
+}
+
+export async function updateMediaTotalSeasons(canonicalId, totalSeasons) {
+  if (!canonicalId || !totalSeasons) return;
+  const sql = getSql();
+  await sql`
+    UPDATE cached_media
+    SET total_seasons = GREATEST(COALESCE(total_seasons, 1), ${totalSeasons})
+    WHERE id = ${canonicalId};
+  `;
+}
+
+export async function saveCanonicalMediaBatch(items) {
+  if (!Array.isArray(items) || items.length === 0) return;
+  const sql = getSql();
+  const now = new Date().toISOString();
+
+  const mediaRecords = [];
+  const mappingRecords = [];
+  const seenMappingKeys = new Set();
+
+  for (const media of items) {
+    if (!media || !media.id || !media.title) continue;
+    const isAnimeSource = media.id.startsWith('omni_ani_') || media.id.startsWith('omni_kitsu_');
+    const mediaType = isAnimeSource ? 'Anime' : (media.mediaType || 'Anime');
+    const isMovie = Boolean(media.isMovie || media.format === 'Movie' || media.mediaType === 'Movie');
+    const format = media.format || (isMovie ? 'Movie' : 'Series');
+    const relatedList = media.relatedMedia || media.related || [];
+    const releaseYear = media.releaseYear || (media.releaseDate ? parseInt(media.releaseDate.substring(0, 4), 10) : null);
+
+    mediaRecords.push({
+      id: media.id,
+      media_type: mediaType,
+      title: media.title,
+      original_title: media.originalTitle || null,
+      romaji_title: media.romajiTitle || null,
+      slug: media.slug || media.title.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+      synopsis: media.synopsis || null,
+      tagline: media.tagline || null,
+      release_date: media.releaseDate || null,
+      release_year: Number.isFinite(releaseYear) ? releaseYear : null,
+      runtime_minutes: media.runtimeMinutes || null,
+      status: media.status || 'Released',
+      rating: media.rating ?? null,
+      vote_count: media.voteCount || 0,
+      popularity_score: media.popularityScore || 0,
+      poster_url: media.posterUrl || null,
+      backdrop_url: media.backdropUrl || media.posterUrl || null,
+      banner_url: media.bannerUrl || media.backdropUrl || null,
+      genres_json: JSON.stringify(media.genres || []),
+      country_of_origin: media.countryOfOrigin || null,
+      studios_json: JSON.stringify(media.studios || []),
+      networks_json: JSON.stringify(media.networks || []),
+      creators_json: JSON.stringify(media.creators || []),
+      cast_json: JSON.stringify(media.cast || []),
+      related_json: JSON.stringify(relatedList),
+      sources_json: JSON.stringify([]),
+      format,
+      total_seasons: isMovie ? null : Math.max(media.totalSeasons || 1, Array.isArray(media.seasons) ? media.seasons.length : 1),
+      total_episodes: media.totalEpisodes || null,
+      next_airing_episode: media.nextAiringEpisode || null,
+      next_airing_at: media.nextAiringAt || null,
+      last_synced_at: now,
+      cache_ttl_hours: media.cacheTtlHours || 48
+    });
+
+    if (Array.isArray(media.providerMappings)) {
+      for (const m of media.providerMappings) {
+        if (!m || !m.provider || !m.id) continue;
+        const key = `${m.provider}:${m.id}`;
+        if (seenMappingKeys.has(key)) continue;
+        seenMappingKeys.add(key);
+        mappingRecords.push({
+          canonical_id: media.id,
+          provider_name: m.provider,
+          external_id: String(m.id),
+          external_url: m.url || null,
+          matched_confidence: m.confidence || 1.0
+        });
+      }
+    }
   }
 
-    console.log('✅ [Neon PostgreSQL] Database schema initialized successfully');
-    schemaInitialized = true;
+  if (mediaRecords.length === 0) return;
+
+  await sql`
+    INSERT INTO cached_media (
+      id, media_type, title, original_title, romaji_title, slug,
+      synopsis, tagline, release_date, release_year, runtime_minutes,
+      status, rating, vote_count, popularity_score, poster_url,
+      backdrop_url, banner_url, genres_json, country_of_origin,
+      studios_json, networks_json, creators_json, cast_json, related_json, sources_json,
+      format, total_seasons, total_episodes, next_airing_episode,
+      next_airing_at, last_synced_at, cache_ttl_hours
+    )
+    SELECT id, media_type, title, original_title, romaji_title, slug,
+      synopsis, tagline, release_date, release_year, runtime_minutes,
+      status, rating, vote_count, popularity_score, poster_url,
+      backdrop_url, banner_url, genres_json, country_of_origin,
+      studios_json, networks_json, creators_json, cast_json, related_json, sources_json,
+      format, total_seasons, total_episodes, next_airing_episode,
+      next_airing_at, last_synced_at, cache_ttl_hours
+    FROM jsonb_to_recordset(${JSON.stringify(mediaRecords)}::jsonb) AS x(
+      id text, media_type text, title text, original_title text, romaji_title text, slug text,
+      synopsis text, tagline text, release_date text, release_year int, runtime_minutes int,
+      status text, rating double precision, vote_count int, popularity_score double precision, poster_url text,
+      backdrop_url text, banner_url text, genres_json text, country_of_origin text,
+      studios_json text, networks_json text, creators_json text, cast_json text, related_json text, sources_json text,
+      format text, total_seasons int, total_episodes int, next_airing_episode int,
+      next_airing_at text, last_synced_at text, cache_ttl_hours int
+    )
+    ON CONFLICT (id) DO UPDATE SET
+      media_type = EXCLUDED.media_type,
+      title = EXCLUDED.title,
+      original_title = EXCLUDED.original_title,
+      romaji_title = EXCLUDED.romaji_title,
+      slug = COALESCE(EXCLUDED.slug, cached_media.slug),
+      synopsis = COALESCE(NULLIF(EXCLUDED.synopsis, ''), cached_media.synopsis),
+      release_date = COALESCE(EXCLUDED.release_date, cached_media.release_date),
+      release_year = COALESCE(EXCLUDED.release_year, cached_media.release_year),
+      status = EXCLUDED.status,
+      rating = COALESCE(EXCLUDED.rating, cached_media.rating),
+      vote_count = GREATEST(COALESCE(EXCLUDED.vote_count, 0), COALESCE(cached_media.vote_count, 0)),
+      popularity_score = GREATEST(COALESCE(EXCLUDED.popularity_score, 0), COALESCE(cached_media.popularity_score, 0)),
+      poster_url = COALESCE(EXCLUDED.poster_url, cached_media.poster_url),
+      backdrop_url = COALESCE(EXCLUDED.backdrop_url, cached_media.backdrop_url),
+      banner_url = COALESCE(EXCLUDED.banner_url, cached_media.banner_url),
+      genres_json = CASE WHEN EXCLUDED.genres_json IS NOT NULL AND EXCLUDED.genres_json != '[]' THEN EXCLUDED.genres_json ELSE cached_media.genres_json END,
+      cast_json = CASE WHEN EXCLUDED.cast_json IS NOT NULL AND EXCLUDED.cast_json != '[]' THEN EXCLUDED.cast_json ELSE cached_media.cast_json END,
+      format = EXCLUDED.format,
+      total_seasons = CASE WHEN EXCLUDED.format = 'Movie' OR EXCLUDED.media_type = 'Movie' THEN NULL ELSE GREATEST(COALESCE(EXCLUDED.total_seasons, 1), COALESCE(cached_media.total_seasons, 1)) END,
+      total_episodes = GREATEST(COALESCE(EXCLUDED.total_episodes, 0), COALESCE(cached_media.total_episodes, 0)),
+      next_airing_episode = EXCLUDED.next_airing_episode,
+      next_airing_at = EXCLUDED.next_airing_at,
+      last_synced_at = EXCLUDED.last_synced_at;
+  `;
+
+  if (mappingRecords.length > 0) {
+    await sql`
+      INSERT INTO media_provider_mappings (
+        canonical_id, provider_name, external_id, external_url, matched_confidence
+      )
+      SELECT canonical_id, provider_name, external_id, external_url, matched_confidence
+      FROM jsonb_to_recordset(${JSON.stringify(mappingRecords)}::jsonb) AS x(
+        canonical_id text, provider_name text, external_id text, external_url text, matched_confidence double precision
+      )
+      ON CONFLICT (provider_name, external_id) DO UPDATE SET
+        canonical_id = EXCLUDED.canonical_id,
+        external_url = COALESCE(EXCLUDED.external_url, media_provider_mappings.external_url);
+    `;
   }
+}
 
 export async function saveCanonicalMedia(media) {
   if (!media || !media.id) return null;
   const sql = getSql();
+
+  const isAnimeSource = media.id.startsWith('omni_ani_') || media.id.startsWith('omni_kitsu_');
+  const mediaType = isAnimeSource ? 'Anime' : (media.mediaType || 'Anime');
+  const isMovie = Boolean(media.isMovie || media.format === 'Movie' || media.mediaType === 'Movie');
+  const format = media.format || (isMovie ? 'Movie' : 'Series');
+  const relatedList = media.relatedMedia || media.related || [];
 
   const now = new Date().toISOString();
   await sql`
@@ -303,17 +519,17 @@ export async function saveCanonicalMedia(media) {
       format, total_seasons, total_episodes, next_airing_episode,
       next_airing_at, last_synced_at, cache_ttl_hours
     ) VALUES (
-      ${media.id}, ${media.mediaType}, ${media.title}, ${media.originalTitle || null},
-      ${media.romajiTitle || null}, ${media.slug || null}, ${media.synopsis || null},
-      ${media.tagline || null}, ${media.releaseDate || null}, ${media.releaseYear || null},
-      ${media.runtimeMinutes || null}, ${media.status || 'Ended'}, ${media.rating || null},
+      ${media.id}, ${mediaType}, ${media.title}, ${media.originalTitle || null},
+      ${media.romajiTitle || null}, ${media.slug || media.title?.toLowerCase().replace(/[^a-z0-9]+/g, '-') || null}, ${media.synopsis || null},
+      ${media.tagline || null}, ${media.releaseDate || null}, ${media.releaseYear || (media.releaseDate ? parseInt(media.releaseDate.substring(0, 4), 10) : null)},
+      ${media.runtimeMinutes || null}, ${media.status || 'Released'}, ${media.rating || null},
       ${media.voteCount || 0}, ${media.popularityScore || 0}, ${media.posterUrl || null},
-      ${media.backdropUrl || null}, ${media.bannerUrl || null}, ${JSON.stringify(media.genres || [])},
+      ${media.backdropUrl || media.posterUrl || null}, ${media.bannerUrl || media.backdropUrl || null}, ${JSON.stringify(media.genres || [])},
       ${media.countryOfOrigin || null}, ${JSON.stringify(media.studios || [])},
       ${JSON.stringify(media.networks || [])}, ${JSON.stringify(media.creators || [])},
-      ${JSON.stringify(media.cast || [])}, ${JSON.stringify(media.related || [])},
-      ${JSON.stringify(media.sources || [])}, ${media.format || (media.mediaType === 'Movie' ? 'Movie' : 'Series')},
-      ${Math.max(media.totalSeasons || 1, Array.isArray(media.seasons) ? media.seasons.length : 1)}, ${media.totalEpisodes || null}, ${media.nextAiringEpisode || null},
+      ${JSON.stringify(media.cast || [])}, ${JSON.stringify(relatedList)},
+      ${JSON.stringify(media.sources || [])}, ${format},
+      ${isMovie ? null : Math.max(media.totalSeasons || 1, Array.isArray(media.seasons) ? media.seasons.length : 1)}, ${media.totalEpisodes || null}, ${media.nextAiringEpisode || null},
       ${media.nextAiringAt || null}, ${now}, ${media.cacheTtlHours || 48}
     )
     ON CONFLICT (id) DO UPDATE SET
@@ -321,7 +537,7 @@ export async function saveCanonicalMedia(media) {
       title = EXCLUDED.title,
       original_title = EXCLUDED.original_title,
       romaji_title = EXCLUDED.romaji_title,
-      slug = EXCLUDED.slug,
+      slug = COALESCE(EXCLUDED.slug, cached_media.slug),
       synopsis = EXCLUDED.synopsis,
       tagline = EXCLUDED.tagline,
       release_date = EXCLUDED.release_date,
@@ -341,9 +557,9 @@ export async function saveCanonicalMedia(media) {
       creators_json = EXCLUDED.creators_json,
       cast_json = EXCLUDED.cast_json,
       related_json = EXCLUDED.related_json,
-      sources_json = EXCLUDED.sources_json,
+      sources_json = COALESCE(NULLIF(EXCLUDED.sources_json, '[]'), cached_media.sources_json),
       format = EXCLUDED.format,
-      total_seasons = GREATEST(COALESCE(EXCLUDED.total_seasons, 1), COALESCE(cached_media.total_seasons, 1), (SELECT COUNT(*)::int FROM media_seasons WHERE canonical_id = cached_media.id)),
+      total_seasons = CASE WHEN EXCLUDED.format = 'Movie' OR EXCLUDED.media_type = 'Movie' THEN NULL ELSE GREATEST(COALESCE(EXCLUDED.total_seasons, 1), COALESCE(cached_media.total_seasons, 1), (SELECT COUNT(*)::int FROM media_seasons WHERE canonical_id = cached_media.id)) END,
       total_episodes = GREATEST(COALESCE(EXCLUDED.total_episodes, 0), COALESCE(cached_media.total_episodes, 0)),
       next_airing_episode = EXCLUDED.next_airing_episode,
       next_airing_at = EXCLUDED.next_airing_at,
@@ -351,104 +567,197 @@ export async function saveCanonicalMedia(media) {
       cache_ttl_hours = EXCLUDED.cache_ttl_hours;
   `;
 
-  // Save provider mappings
-  if (media.providerMappings) {
-    for (const [providerName, externalId] of Object.entries(media.providerMappings)) {
-      if (!externalId) continue;
-      await sql`
-        INSERT INTO media_provider_mappings (
-          canonical_id, provider_name, external_id, external_url
-        ) VALUES (
-          ${media.id}, ${providerName}, ${String(externalId)}, ${null}
+  // Batch all child inserts concurrently via jsonb_to_recordset (5 parallel queries instead of 150+ sequential!)
+  const childOps = [];
+
+  if (Array.isArray(media.providerMappings) && media.providerMappings.length > 0) {
+    const mapRows = media.providerMappings
+      .filter(m => m && m.provider && m.id)
+      .map(m => ({
+        canonical_id: media.id,
+        provider_name: m.provider,
+        external_id: String(m.id),
+        external_url: m.url || null,
+        matched_confidence: m.confidence || 1.0
+      }));
+    if (mapRows.length > 0) {
+      childOps.push(sql`
+        INSERT INTO media_provider_mappings (canonical_id, provider_name, external_id, external_url, matched_confidence)
+        SELECT canonical_id, provider_name, external_id, external_url, matched_confidence
+        FROM jsonb_to_recordset(${JSON.stringify(mapRows)}::jsonb) AS x(
+          canonical_id text, provider_name text, external_id text, external_url text, matched_confidence double precision
         )
         ON CONFLICT (provider_name, external_id) DO UPDATE SET
-          canonical_id = EXCLUDED.canonical_id;
-      `;
+          canonical_id = EXCLUDED.canonical_id,
+          external_url = COALESCE(EXCLUDED.external_url, media_provider_mappings.external_url);
+      `);
+    }
+  } else if (media.providerMappings && typeof media.providerMappings === 'object') {
+    const mapRows = Object.entries(media.providerMappings)
+      .filter(([, externalId]) => Boolean(externalId))
+      .map(([providerName, externalId]) => ({
+        canonical_id: media.id,
+        provider_name: providerName,
+        external_id: String(externalId),
+        external_url: null
+      }));
+    if (mapRows.length > 0) {
+      childOps.push(sql`
+        INSERT INTO media_provider_mappings (canonical_id, provider_name, external_id, external_url)
+        SELECT canonical_id, provider_name, external_id, external_url
+        FROM jsonb_to_recordset(${JSON.stringify(mapRows)}::jsonb) AS x(
+          canonical_id text, provider_name text, external_id text, external_url text
+        )
+        ON CONFLICT (provider_name, external_id) DO UPDATE SET canonical_id = EXCLUDED.canonical_id;
+      `);
     }
   }
 
-  // Save seasons
+  const seasonRows = [];
+  const epRowsMap = new Map();
+
   if (Array.isArray(media.seasons)) {
     for (const s of media.seasons) {
-      await sql`
-        INSERT INTO media_seasons (
-          canonical_id, season_number, title, overview, episode_count, poster_url, air_date
-        ) VALUES (
-          ${media.id}, ${s.seasonNumber}, ${s.title || null}, ${s.overview || null},
-          ${s.episodeCount || 0}, ${s.posterUrl || null}, ${s.airDate || null}
-        )
-        ON CONFLICT (canonical_id, season_number) DO UPDATE SET
-          title = EXCLUDED.title,
-          overview = EXCLUDED.overview,
-          episode_count = EXCLUDED.episode_count,
-          poster_url = EXCLUDED.poster_url,
-          air_date = EXCLUDED.air_date;
-      `;
+      seasonRows.push({
+        canonical_id: media.id,
+        season_number: s.seasonNumber,
+        title: s.title || `Season ${s.seasonNumber}`,
+        overview: s.overview || null,
+        episode_count: s.episodeCount || (Array.isArray(s.episodes) ? s.episodes.length : 0),
+        poster_url: s.posterUrl || null,
+        air_date: s.airDate || null
+      });
+      if (Array.isArray(s.episodes)) {
+        for (const ep of s.episodes) {
+          epRowsMap.set(`${s.seasonNumber}:${ep.episodeNumber}`, {
+            canonical_id: media.id,
+            season_number: s.seasonNumber,
+            episode_number: ep.episodeNumber,
+            title: ep.title || `Episode ${ep.episodeNumber}`,
+            overview: ep.overview || null,
+            air_date: ep.airDate || null,
+            runtime_minutes: ep.runtimeMinutes || null,
+            still_url: ep.stillUrl || null,
+            vote_average: ep.voteAverage || null
+          });
+        }
+      }
     }
   }
 
-  // Save episodes
   if (Array.isArray(media.episodes)) {
     for (const ep of media.episodes) {
-      await sql`
-        INSERT INTO media_episodes (
-          canonical_id, season_number, episode_number, title, overview, air_date, runtime_minutes, still_url, vote_average
-        ) VALUES (
-          ${media.id}, ${ep.seasonNumber}, ${ep.episodeNumber}, ${ep.title || null},
-          ${ep.overview || null}, ${ep.airDate || null}, ${ep.runtimeMinutes || null},
-          ${ep.stillUrl || null}, ${ep.voteAverage || null}
-        )
-        ON CONFLICT (canonical_id, season_number, episode_number) DO UPDATE SET
-          title = EXCLUDED.title,
-          overview = EXCLUDED.overview,
-          air_date = EXCLUDED.air_date,
-          runtime_minutes = EXCLUDED.runtime_minutes,
-          still_url = EXCLUDED.still_url,
-          vote_average = EXCLUDED.vote_average;
-      `;
+      const sNum = ep.seasonNumber || 1;
+      epRowsMap.set(`${sNum}:${ep.episodeNumber}`, {
+        canonical_id: media.id,
+        season_number: sNum,
+        episode_number: ep.episodeNumber,
+        title: ep.title || `Episode ${ep.episodeNumber}`,
+        overview: ep.overview || null,
+        air_date: ep.airDate || null,
+        runtime_minutes: ep.runtimeMinutes || null,
+        still_url: ep.stillUrl || null,
+        vote_average: ep.voteAverage || null
+      });
     }
   }
 
-  // Save trailers
-  if (Array.isArray(media.trailers)) {
-    for (const t of media.trailers) {
-      const tid = t.id || `${media.id}_${t.videoKey}`;
-      await sql`
-        INSERT INTO media_trailers (
-          id, canonical_id, source_site, video_key, title, thumbnail_url, is_official
-        ) VALUES (
-          ${tid}, ${media.id}, ${t.sourceSite || 'YouTube'}, ${t.videoKey},
-          ${t.title || null}, ${t.thumbnailUrl || null}, ${t.isOfficial ? 1 : 0}
-        )
-        ON CONFLICT (id) DO UPDATE SET
-          video_key = EXCLUDED.video_key,
-          title = EXCLUDED.title,
-          thumbnail_url = EXCLUDED.thumbnail_url;
-      `;
-    }
+  if (seasonRows.length > 0) {
+    childOps.push(sql`
+      INSERT INTO media_seasons (canonical_id, season_number, title, overview, episode_count, poster_url, air_date)
+      SELECT canonical_id, season_number, title, overview, episode_count, poster_url, air_date
+      FROM jsonb_to_recordset(${JSON.stringify(seasonRows)}::jsonb) AS x(
+        canonical_id text, season_number int, title text, overview text, episode_count int, poster_url text, air_date text
+      )
+      ON CONFLICT (canonical_id, season_number) DO UPDATE SET
+        title = EXCLUDED.title,
+        overview = EXCLUDED.overview,
+        episode_count = EXCLUDED.episode_count,
+        poster_url = EXCLUDED.poster_url,
+        air_date = EXCLUDED.air_date;
+    `);
   }
 
-  // Save watch providers
-  if (Array.isArray(media.watchProviders)) {
+  const epRows = Array.from(epRowsMap.values());
+  if (epRows.length > 0) {
+    childOps.push(sql`
+      INSERT INTO media_episodes (canonical_id, season_number, episode_number, title, overview, air_date, runtime_minutes, still_url, vote_average)
+      SELECT canonical_id, season_number, episode_number, title, overview, air_date, runtime_minutes, still_url, vote_average
+      FROM jsonb_to_recordset(${JSON.stringify(epRows)}::jsonb) AS x(
+        canonical_id text, season_number int, episode_number int, title text, overview text,
+        air_date text, runtime_minutes int, still_url text, vote_average double precision
+      )
+      ON CONFLICT (canonical_id, season_number, episode_number) DO UPDATE SET
+        title = EXCLUDED.title,
+        overview = EXCLUDED.overview,
+        air_date = EXCLUDED.air_date,
+        runtime_minutes = EXCLUDED.runtime_minutes,
+        still_url = EXCLUDED.still_url,
+        vote_average = EXCLUDED.vote_average;
+    `);
+  }
+
+  if (Array.isArray(media.trailers) && media.trailers.length > 0) {
+    const trRows = media.trailers.map(t => ({
+      id: t.id || `${media.id}_tr_${t.videoKey}`,
+      canonical_id: media.id,
+      source_site: t.site || t.sourceSite || 'YouTube',
+      video_key: t.videoKey,
+      title: t.title || 'Official Trailer',
+      thumbnail_url: t.thumbnailUrl || `https://img.youtube.com/vi/${t.videoKey}/hqdefault.jpg`,
+      is_official: t.isOfficial ? 1 : 0
+    }));
+    childOps.push(sql`
+      INSERT INTO media_trailers (id, canonical_id, source_site, video_key, title, thumbnail_url, is_official)
+      SELECT id, canonical_id, source_site, video_key, title, thumbnail_url, is_official
+      FROM jsonb_to_recordset(${JSON.stringify(trRows)}::jsonb) AS x(
+        id text, canonical_id text, source_site text, video_key text, title text, thumbnail_url text, is_official int
+      )
+      ON CONFLICT (id) DO UPDATE SET
+        video_key = EXCLUDED.video_key,
+        title = EXCLUDED.title,
+        thumbnail_url = EXCLUDED.thumbnail_url;
+    `);
+  }
+
+  if (Array.isArray(media.watchProviders) && media.watchProviders.length > 0) {
+    const wpMap = new Map();
     for (const wp of media.watchProviders) {
       const providerName = wp.providerName || wp.name || 'Stream Provider';
       const regionCode = wp.regionCode || wp.region || 'US';
-      const availType = wp.availabilityType || wp.type || 'Subscription';
-      const wpid = `${media.id}_${regionCode}_${providerName}_${availType}`;
-      await sql`
-        INSERT INTO media_watch_providers (
-          id, canonical_id, region_code, provider_name, provider_logo_url, availability_type, web_url, display_priority, last_verified_at
-        ) VALUES (
-          ${wpid}, ${media.id}, ${regionCode}, ${providerName},
-          ${wp.providerLogoUrl || wp.logoUrl || null}, ${availType},
-          ${wp.webUrl || null}, ${wp.displayPriority || wp.priority || 10}, ${now}
+      const availType = wp.availabilityType || wp.type || 'FLATRATE';
+      const wpid = `${media.id}_${regionCode}_${providerName.toLowerCase().replace(/[^a-z0-9]/g, '')}_${availType}`;
+      wpMap.set(wpid, {
+        id: wpid,
+        canonical_id: media.id,
+        region_code: regionCode,
+        provider_name: providerName,
+        provider_logo_url: wp.providerLogoUrl || wp.logoUrl || null,
+        availability_type: availType,
+        web_url: wp.webUrl || null,
+        display_priority: wp.displayPriority || wp.priority || 10,
+        last_verified_at: now
+      });
+    }
+    const wpRows = Array.from(wpMap.values());
+    if (wpRows.length > 0) {
+      childOps.push(sql`
+        INSERT INTO media_watch_providers (id, canonical_id, region_code, provider_name, provider_logo_url, availability_type, web_url, display_priority, last_verified_at)
+        SELECT id, canonical_id, region_code, provider_name, provider_logo_url, availability_type, web_url, display_priority, last_verified_at
+        FROM jsonb_to_recordset(${JSON.stringify(wpRows)}::jsonb) AS x(
+          id text, canonical_id text, region_code text, provider_name text, provider_logo_url text,
+          availability_type text, web_url text, display_priority int, last_verified_at text
         )
         ON CONFLICT (id) DO UPDATE SET
           provider_logo_url = EXCLUDED.provider_logo_url,
           web_url = EXCLUDED.web_url,
           last_verified_at = EXCLUDED.last_verified_at;
-      `;
+      `);
     }
+  }
+
+  if (childOps.length > 0) {
+    await Promise.all(childOps);
   }
 
   return getCanonicalMedia(media.id);
@@ -458,44 +767,128 @@ export async function getCanonicalMedia(id) {
   if (!id) return null;
   const sql = getSql();
 
-  const rows = await sql`SELECT * FROM cached_media WHERE id = ${id} LIMIT 1;`;
+  const [
+    rows,
+    mappings,
+    seasonsRows,
+    episodesRows,
+    trailers,
+    providers,
+    userSources,
+    registry
+  ] = await Promise.all([
+    sql`SELECT * FROM cached_media WHERE id = ${id} LIMIT 1;`,
+    sql`SELECT * FROM media_provider_mappings WHERE canonical_id = ${id};`,
+    sql`SELECT * FROM media_seasons WHERE canonical_id = ${id} ORDER BY season_number ASC;`,
+    sql`SELECT * FROM media_episodes WHERE canonical_id = ${id} ORDER BY season_number ASC, episode_number ASC;`,
+    sql`SELECT * FROM media_trailers WHERE canonical_id = ${id};`,
+    sql`SELECT * FROM media_watch_providers WHERE canonical_id = ${id} ORDER BY display_priority ASC;`,
+    sql`SELECT * FROM user_sources WHERE canonical_id = ${id} ORDER BY created_at DESC;`,
+    getAllMirrorSources()
+  ]);
+
   if (!rows || rows.length === 0) return null;
-
   const item = rows[0];
-  const mappings = await sql`SELECT * FROM media_provider_mappings WHERE canonical_id = ${id};`;
-  const seasons = await sql`SELECT * FROM media_seasons WHERE canonical_id = ${id} ORDER BY season_number ASC;`;
-  const episodes = await sql`SELECT * FROM media_episodes WHERE canonical_id = ${id} ORDER BY season_number ASC, episode_number ASC;`;
-  const trailers = await sql`SELECT * FROM media_trailers WHERE canonical_id = ${id};`;
-  const providers = await sql`SELECT * FROM media_watch_providers WHERE canonical_id = ${id} ORDER BY display_priority ASC;`;
-  const userSources = await sql`SELECT * FROM user_sources WHERE canonical_id = ${id} ORDER BY created_at DESC;`;
 
-  const providerMappings = {};
-  for (const m of mappings) {
-    providerMappings[m.provider_name] = m.external_id;
+  const cleanTitle = item.title || 'Media';
+  const episodesBySeason = new Map();
+  for (const e of episodesRows) {
+    if (!episodesBySeason.has(e.season_number)) {
+      episodesBySeason.set(e.season_number, []);
+    }
+    episodesBySeason.get(e.season_number).push({
+      episodeNumber: e.episode_number,
+      title: e.title,
+      overview: e.overview,
+      airDate: e.air_date,
+      runtimeMinutes: e.runtime_minutes,
+      stillUrl: e.still_url,
+      voteAverage: e.vote_average,
+      links: item.media_type === 'Anime'
+        ? [
+            `https://hianime.org/filter?search=${encodeURIComponent(cleanTitle)}`,
+            `https://anitaku.pe/search.html?keyword=${encodeURIComponent(cleanTitle)}`
+          ]
+        : [
+            `https://7reels.cc/search?q=${encodeURIComponent(cleanTitle)}`,
+            `https://www.1flex.org/search?q=${encodeURIComponent(cleanTitle)}`
+          ]
+    });
   }
 
-  let baseSources = [];
-  try {
-    baseSources = JSON.parse(item.sources_json || '[]');
-  } catch (e) {}
+  const seasons = seasonsRows.map(s => ({
+    seasonNumber: s.season_number,
+    title: s.title,
+    overview: s.overview,
+    episodeCount: s.episode_count,
+    posterUrl: s.poster_url,
+    airDate: s.air_date,
+    episodes: episodesBySeason.get(s.season_number) || []
+  }));
+
+  const isMovie = item.format === 'Movie' || item.media_type === 'Movie';
+  const format = item.format || (isMovie ? 'Movie' : 'Series');
+  const genres = safeJsonParse(item.genres_json, []);
+  const cast = safeJsonParse(item.cast_json, []);
+  let relatedMedia = safeJsonParse(item.related_json, []);
+
+  if (relatedMedia.length === 0 && genres.length > 0) {
+    const primaryGenre = genres[0];
+    const relatedRows = await sql`
+      SELECT id, title, poster_url, media_type, rating
+      FROM cached_media
+      WHERE id != ${item.id} AND genres_json LIKE ${`%"${primaryGenre}"%`}
+      ORDER BY popularity_score DESC LIMIT 6;
+    `;
+    relatedMedia = relatedRows.map(r => ({
+      id: r.id,
+      title: r.title,
+      posterUrl: r.poster_url,
+      mediaType: r.media_type,
+      rating: r.rating,
+      relationType: 'RECOMMENDED'
+    }));
+  }
+
+  const customSources = safeJsonParse(item.sources_json, []).filter(cs => cs && cs.id && !cs.id.startsWith('mirror_'));
+  const defaultMirrors = generateDefaultMirrors({
+    id: item.id,
+    title: item.title,
+    mediaType: item.media_type,
+    releaseYear: item.release_year,
+    isMovie
+  }, registry.length > 0 ? registry : undefined);
 
   const mergedSources = [
-    ...baseSources,
+    ...defaultMirrors,
+    ...customSources,
     ...userSources.map(us => ({
       id: us.id,
       name: us.name,
       sourceName: us.name,
       url: us.url,
-      type: 'Custom Source',
+      type: 'Stream',
       quality: us.quality || 'HD',
-      audio: us.language || 'Original'
+      audio: us.language || 'Original',
+      isCustom: true
     }))
   ];
+
+  const mainCharacters = (() => {
+    const mains = cast.filter(c => c.role === 'MAIN');
+    return (mains.length > 0 ? mains : cast).slice(0, 4).map(c => ({
+      name: c.character,
+      image: c.characterImage || c.actorImage || null,
+      role: c.role || 'MAIN',
+      actor: c.actor || null
+    }));
+  })();
 
   return {
     id: item.id,
     mediaType: item.media_type,
-    format: item.format || (item.media_type === 'Movie' ? 'Movie' : 'Series'),
+    format,
+    isMovie,
     title: item.title,
     originalTitle: item.original_title,
     romajiTitle: item.romaji_title,
@@ -512,40 +905,30 @@ export async function getCanonicalMedia(id) {
     posterUrl: item.poster_url,
     backdropUrl: item.backdrop_url,
     bannerUrl: item.banner_url,
-    genres: JSON.parse(item.genres_json || '[]'),
+    genres,
     countryOfOrigin: item.country_of_origin,
-    studios: JSON.parse(item.studios_json || '[]'),
-    networks: JSON.parse(item.networks_json || '[]'),
-    creators: JSON.parse(item.creators_json || '[]'),
-    cast: JSON.parse(item.cast_json || '[]'),
-    related: JSON.parse(item.related_json || '[]'),
+    studios: safeJsonParse(item.studios_json, []),
+    networks: safeJsonParse(item.networks_json, []),
+    creators: safeJsonParse(item.creators_json, []),
+    cast,
+    mainCharacters,
+    relatedMedia,
+    related: relatedMedia,
     sources: mergedSources,
-    totalSeasons: Math.max(item.total_seasons || 1, seasons.length),
-    totalEpisodes: Math.max(item.total_episodes || 0, episodes.length) || null,
+    totalSeasons: isMovie ? null : Math.max(item.total_seasons || 1, seasonsRows.length),
+    totalEpisodes: Math.max(item.total_episodes || 0, episodesRows.length) || null,
     nextAiringEpisode: item.next_airing_episode,
     nextAiringAt: item.next_airing_at,
     lastSyncedAt: item.last_synced_at,
-    providerMappings,
-    seasons: seasons.map(s => ({
-      seasonNumber: s.season_number,
-      title: s.title,
-      overview: s.overview,
-      episodeCount: s.episode_count,
-      posterUrl: s.poster_url,
-      airDate: s.air_date
+    providerMappings: mappings.map(m => ({
+      provider: m.provider_name,
+      id: m.external_id,
+      url: m.external_url
     })),
-    episodes: episodes.map(e => ({
-      seasonNumber: e.season_number,
-      episodeNumber: e.episode_number,
-      title: e.title,
-      overview: e.overview,
-      airDate: e.air_date,
-      runtimeMinutes: e.runtime_minutes,
-      stillUrl: e.still_url,
-      voteAverage: e.vote_average
-    })),
+    seasons,
     trailers: trailers.map(t => ({
       id: t.id,
+      site: t.source_site,
       sourceSite: t.source_site,
       videoKey: t.video_key,
       title: t.title,
@@ -554,12 +937,11 @@ export async function getCanonicalMedia(id) {
     })),
     watchProviders: providers.map(p => ({
       id: p.id,
-      regionCode: p.region_code,
-      providerName: p.provider_name,
-      providerLogoUrl: p.provider_logo_url,
-      availabilityType: p.availability_type,
-      webUrl: p.web_url,
-      displayPriority: p.display_priority
+      region: p.region_code,
+      name: p.provider_name,
+      logoUrl: p.provider_logo_url,
+      type: p.availability_type,
+      webUrl: p.web_url
     }))
   };
 }
@@ -587,8 +969,24 @@ export function isSubsequentSeasonTitle(item) {
   return pattern.test(item.title);
 }
 
-export async function searchCachedMedia(query, mediaType) {
+export async function searchCachedMedia(query, optsOrType = {}) {
+  const opts = typeof optsOrType === 'string' ? { type: optsOrType } : (optsOrType || {});
+  const {
+    type = opts.mediaType || 'All',
+    genre = 'All',
+    sort = 'popularity_desc',
+    limit = 24,
+    page = 1,
+    animeFormat = 'All',
+    format = 'All',
+    character = null,
+    searchMode = 'all',
+    mainCharOnly = false,
+    excludeIds = ''
+  } = opts;
+
   const sql = getSql();
+  const targetChar = (character || (searchMode === 'character' ? query : '') || '').trim().toLowerCase();
   const tokens = (query || '')
     .toLowerCase()
     .replace(/[^\p{L}\p{N}\s]/gu, ' ')
@@ -596,43 +994,114 @@ export async function searchCachedMedia(query, mediaType) {
     .split(/\s+/)
     .filter(t => t.length > 0);
 
-  if (tokens.length === 0) return [];
+  if (tokens.length === 0 && !targetChar) return [];
 
   let rows;
-  if (mediaType && mediaType !== 'All') {
+  if (type && type !== 'All' && type !== 'Movie') {
     rows = await sql`
-      SELECT * FROM cached_media 
-      WHERE media_type = ${mediaType}
-      ORDER BY popularity_score DESC LIMIT 100;
+      SELECT * FROM cached_media
+      WHERE media_type = ${type}
+      ORDER BY popularity_score DESC LIMIT 250;
     `;
   } else {
     rows = await sql`
-      SELECT * FROM cached_media 
-      ORDER BY popularity_score DESC LIMIT 100;
+      SELECT * FROM cached_media
+      ORDER BY popularity_score DESC LIMIT 250;
     `;
   }
 
-  // Filter in-memory matching tokens across titles
-  return rows.filter(item => !isSubsequentSeasonTitle(item)).filter(item => {
-    const combined = `${item.title} ${item.original_title || ''} ${item.romaji_title || ''} ${item.slug || ''}`.toLowerCase();
+  let filtered = rows.filter(item => !isSubsequentSeasonTitle(item));
+  if (type === 'Movie') {
+    filtered = filtered.filter(i => i.media_type === 'Movie' || i.format === 'Movie');
+  }
+  const activeFormat = animeFormat !== 'All' ? animeFormat : (format !== 'All' ? format : 'All');
+  if (type === 'Anime' && activeFormat !== 'All') {
+    filtered = filtered.filter(i => (i.format || 'Series') === activeFormat);
+  }
+  if (genre && genre !== 'All') {
+    const gLower = genre.toLowerCase();
+    filtered = filtered.filter(i => safeJsonParse(i.genres_json, []).some(g => String(g).toLowerCase() === gLower));
+  }
+
+  const excludeSet = new Set(
+    (typeof excludeIds === 'string' ? excludeIds.split(',') : Array.from(excludeIds || []))
+      .map(s => String(s).trim())
+      .filter(Boolean)
+  );
+  if (excludeSet.size > 0) {
+    filtered = filtered.filter(i => !excludeSet.has(i.id));
+  }
+
+  filtered = filtered.filter(item => {
+    const cast = safeJsonParse(item.cast_json, []);
+    if (targetChar) {
+      return cast.some(c =>
+        ((c.character || '').toLowerCase().includes(targetChar) || (c.actor || '').toLowerCase().includes(targetChar)) &&
+        (!mainCharOnly || c.role === 'MAIN' || !c.role)
+      );
+    }
+    const combined = `${item.title} ${item.original_title || ''} ${item.romaji_title || ''} ${item.slug || ''} ${item.cast_json || ''}`.toLowerCase();
     return tokens.every(token => combined.includes(token));
-  }).map(row => ({
-    id: row.id,
-    mediaType: row.media_type,
-    format: row.format || (row.media_type === 'Movie' ? 'Movie' : 'Series'),
-    title: row.title,
-    originalTitle: row.original_title,
-    romajiTitle: row.romaji_title,
-    slug: row.slug,
-    synopsis: row.synopsis,
-    releaseDate: row.release_date,
-    releaseYear: row.release_year,
-    rating: row.rating,
-    popularityScore: row.popularity_score,
-    posterUrl: row.poster_url,
-    backdropUrl: row.backdrop_url,
-    genres: JSON.parse(row.genres_json || '[]')
-  }));
+  });
+
+  const pageNum = Math.max(1, parseInt(page, 10) || 1);
+  const limitNum = Math.max(1, parseInt(limit, 10) || 24);
+  const offset = excludeSet.size > 0 ? 0 : (pageNum - 1) * limitNum;
+
+  return filtered.slice(offset, offset + limitNum).map(row => {
+    const cast = safeJsonParse(row.cast_json, []);
+    const mains = cast.filter(c => c.role === 'MAIN');
+    const isMovie = row.format === 'Movie' || row.media_type === 'Movie';
+    const mapped = {
+      id: row.id,
+      mediaType: row.media_type,
+      format: row.format || (isMovie ? 'Movie' : 'Series'),
+      isMovie,
+      title: row.title,
+      originalTitle: row.original_title,
+      romajiTitle: row.romaji_title,
+      slug: row.slug,
+      synopsis: row.synopsis,
+      releaseDate: row.release_date,
+      releaseYear: row.release_year,
+      rating: row.rating,
+      popularityScore: row.popularity_score,
+      posterUrl: row.poster_url,
+      backdropUrl: row.backdrop_url,
+      totalSeasons: isMovie ? null : row.total_seasons,
+      totalEpisodes: row.total_episodes,
+      genres: safeJsonParse(row.genres_json, []),
+      cast,
+      mainCharacters: (mains.length > 0 ? mains : cast).slice(0, 4).map(c => ({
+        name: c.character,
+        image: c.characterImage || c.actorImage || null,
+        role: c.role || 'MAIN',
+        actor: c.actor || null
+      }))
+    };
+
+    if (targetChar) {
+      const match = cast.find(c =>
+        (c.character || '').toLowerCase().includes(targetChar) ||
+        (c.actor || '').toLowerCase().includes(targetChar)
+      );
+      if (match) {
+        mapped.matchedCharacter = {
+          name: match.character || match.actor,
+          actor: match.actor || null,
+          image: match.characterImage || match.actorImage || null,
+          role: match.role || 'MAIN'
+        };
+        mapped.matchedPerson = {
+          name: match.actor || match.character,
+          character: match.character,
+          image: match.actorImage || match.characterImage || null,
+          role: match.role || 'MAIN'
+        };
+      }
+    }
+    return mapped;
+  });
 }
 
 export async function remapDuplicateCanonicalMedia(primaryId, duplicateId) {
@@ -663,12 +1132,26 @@ export async function remapDuplicateCanonicalMedia(primaryId, duplicateId) {
   }
 }
 
-export async function getCachedTrending({ type = 'All', animeFormat = 'All', limit = 24, offset, page = 1, genre = 'All', sort = 'popularity_desc', excludeIds = '' } = {}) {
+export async function getCachedTrending({ type = 'All', animeFormat = 'All', format = 'All', limit = 24, offset, page = 1, genre = 'All', sort = 'popularity_desc', excludeIds = '' } = {}) {
   const sql = getSql();
+  const activeFormat = animeFormat !== 'All' ? animeFormat : (format !== 'All' ? format : 'All');
+  const limitNum = Math.max(1, parseInt(limit, 10) || 24);
+  const pageNum = Math.max(1, parseInt(page, 10) || 1);
+  const offsetNum = offset !== undefined ? offset : (pageNum - 1) * limitNum;
+
+  // Select lightweight card columns only (skipping giant related_json, sources_json, studios_json, etc.)
   const rows = await sql`
-    SELECT * FROM cached_media
-    ORDER BY popularity_score DESC
-    LIMIT 500;
+    SELECT id, media_type, format, title, original_title, romaji_title, slug,
+           LEFT(synopsis, 280) AS synopsis, release_date, release_year, status,
+           rating, popularity_score, poster_url, backdrop_url, genres_json, cast_json,
+           total_seasons, total_episodes, next_airing_episode, next_airing_at
+    FROM cached_media
+    ORDER BY
+      CASE WHEN ${sort} = 'rating_desc' THEN rating END DESC NULLS LAST,
+      CASE WHEN ${sort} IN ('release_desc', 'year_desc') THEN release_year END DESC NULLS LAST,
+      CASE WHEN ${sort} = 'title_asc' THEN title END ASC,
+      popularity_score DESC NULLS LAST
+    LIMIT 250;
   `;
 
   let filtered = rows.filter(i => !isSubsequentSeasonTitle(i));
@@ -679,18 +1162,12 @@ export async function getCachedTrending({ type = 'All', animeFormat = 'All', lim
       filtered = filtered.filter(i => i.media_type === type);
     }
   }
-  if (type === 'Anime' && animeFormat !== 'All') {
-    filtered = filtered.filter(i => (i.format || 'Series') === animeFormat);
+  if (type === 'Anime' && activeFormat !== 'All') {
+    filtered = filtered.filter(i => (i.format || 'Series') === activeFormat);
   }
   if (genre !== 'All') {
-    filtered = filtered.filter(i => {
-      try {
-        const g = JSON.parse(i.genres_json || '[]');
-        return g.includes(genre);
-      } catch (e) {
-        return false;
-      }
-    });
+    const gLower = genre.toLowerCase();
+    filtered = filtered.filter(i => safeJsonParse(i.genres_json, []).some(g => String(g).toLowerCase() === gLower));
   }
 
   const excludeList = (typeof excludeIds === 'string' ? excludeIds.split(',') : Array.from(excludeIds || [])).map(s => String(s).trim()).filter(Boolean);
@@ -699,38 +1176,52 @@ export async function getCachedTrending({ type = 'All', animeFormat = 'All', lim
     filtered = filtered.filter(i => !excludeSet.has(i.id));
   }
 
-  const limitNum = Math.max(1, parseInt(limit, 10) || 24);
-  const pageNum = Math.max(1, parseInt(page, 10) || 1);
-  const offsetNum = offset !== undefined ? offset : (pageNum - 1) * limitNum;
-
-  return filtered.slice(offsetNum, offsetNum + limitNum).map(row => ({
-    id: row.id,
-    mediaType: row.media_type,
-    format: row.format || (row.media_type === 'Movie' ? 'Movie' : 'Series'),
-    title: row.title,
-    originalTitle: row.original_title,
-    romajiTitle: row.romaji_title,
-    slug: row.slug,
-    synopsis: row.synopsis,
-    releaseDate: row.release_date,
-    releaseYear: row.release_year,
-    rating: row.rating,
-    popularityScore: row.popularity_score,
-    posterUrl: row.poster_url,
-    backdropUrl: row.backdrop_url,
-    genres: JSON.parse(row.genres_json || '[]')
-  }));
+  return filtered.slice(offsetNum, offsetNum + limitNum).map(row => {
+    const cast = safeJsonParse(row.cast_json, []);
+    const mains = cast.filter(c => c.role === 'MAIN');
+    const isMovie = row.format === 'Movie' || row.media_type === 'Movie';
+    return {
+      id: row.id,
+      mediaType: row.media_type,
+      format: row.format || (isMovie ? 'Movie' : 'Series'),
+      isMovie,
+      title: row.title,
+      originalTitle: row.original_title,
+      romajiTitle: row.romaji_title,
+      slug: row.slug,
+      synopsis: row.synopsis,
+      releaseDate: row.release_date,
+      releaseYear: row.release_year,
+      status: row.status,
+      rating: row.rating,
+      popularityScore: row.popularity_score,
+      posterUrl: row.poster_url,
+      backdropUrl: row.backdrop_url,
+      totalSeasons: isMovie ? null : row.total_seasons,
+      totalEpisodes: row.total_episodes,
+      nextAiringEpisode: row.next_airing_episode,
+      nextAiringAt: row.next_airing_at,
+      genres: safeJsonParse(row.genres_json, []),
+      cast: cast.slice(0, 4),
+      mainCharacters: (mains.length > 0 ? mains : cast).slice(0, 4).map(c => ({
+        name: c.character,
+        image: c.characterImage || c.actorImage || null,
+        role: c.role || 'MAIN',
+        actor: c.actor || null
+      }))
+    };
+  });
 }
 
 export async function getCatalogItems(filters = {}) {
   const sql = getSql();
-  const { status = 'All', excludeStatus = '', type = 'All', sort = 'updated_desc', favoriteOnly = false, search = '', genre = 'All', animeFormat = 'All', page, limit, userId } = filters;
+  const { status = 'All', excludeStatus = '', type = 'All', sort = 'updated_desc', favoriteOnly = false, search = '', character = '', genre = 'All', animeFormat = 'All', format = 'All', page, limit, userId } = filters;
   const targetUserId = userId || 'user_makisanis106';
 
   const rows = await sql`
-    SELECT ci.*, cm.genres_json, cm.synopsis, cm.rating as global_rating, cm.total_episodes as canonical_total_episodes, cm.cast_json
+    SELECT ci.*, cm.genres_json, cm.synopsis, cm.rating as global_rating, cm.total_episodes as canonical_total_episodes, cm.total_seasons as canonical_total_seasons, cm.cast_json
     FROM catalog_items ci
-    LEFT JOIN cached_media cm ON ci.canonical_id = cm.id
+    LEFT JOIN cached_media cm ON ci.canonical_id = cm.id OR ci.id = cm.id
     WHERE (ci.user_id = ${targetUserId} OR ci.user_id IS NULL)
     ORDER BY ci.updated_at DESC;
   `;
@@ -738,7 +1229,11 @@ export async function getCatalogItems(filters = {}) {
   let filtered = rows;
 
   if (status !== 'All') {
-    filtered = filtered.filter(i => i.user_status === status);
+    if (status === 'Rewatching') {
+      filtered = filtered.filter(i => i.user_status === 'Rewatching' || Boolean(i.is_rewatching));
+    } else {
+      filtered = filtered.filter(i => i.user_status === status);
+    }
   }
   if (excludeStatus && excludeStatus.trim()) {
     filtered = filtered.filter(i => i.user_status !== excludeStatus.trim());
@@ -746,29 +1241,33 @@ export async function getCatalogItems(filters = {}) {
   if (type !== 'All') {
     filtered = filtered.filter(i => i.media_type === type);
   }
-  if (type === 'Anime' && animeFormat !== 'All') {
-    filtered = filtered.filter(i => (i.format || 'Series') === animeFormat);
+  const activeFormat = animeFormat !== 'All' ? animeFormat : (format !== 'All' ? format : 'All');
+  if (type === 'Anime' && activeFormat !== 'All') {
+    filtered = filtered.filter(i => (i.format || 'Series') === activeFormat);
   }
   if (favoriteOnly) {
     filtered = filtered.filter(i => Boolean(i.is_favorite));
   }
   if (genre !== 'All') {
     filtered = filtered.filter(i => {
-      try {
-        let g = JSON.parse(i.genres_json || '[]');
-        if (!Array.isArray(g) || g.length === 0) {
-          g = JSON.parse(i.tags_json || '[]');
-        }
-        return Array.isArray(g) && g.some(itemG => itemG && itemG.toLowerCase() === genre.toLowerCase());
-      } catch (e) {
-        return false;
+      let g = safeJsonParse(i.genres_json, []);
+      if (!Array.isArray(g) || g.length === 0) {
+        g = safeJsonParse(i.tags_json, []);
       }
+      return Array.isArray(g) && g.some(itemG => itemG && itemG.toLowerCase() === genre.toLowerCase());
     });
   }
   if (search && search.trim()) {
     const q = search.toLowerCase();
-    filtered = filtered.filter(i => (i.title || '').toLowerCase().includes(q));
+    filtered = filtered.filter(i => (i.title || '').toLowerCase().includes(q) || (i.cast_json || '').toLowerCase().includes(q));
   }
+  if (character && character.trim()) {
+    const cTerm = character.trim().toLowerCase();
+    filtered = filtered.filter(i => (i.cast_json || '').toLowerCase().includes(cTerm));
+  }
+
+  // Total count BEFORE cross-page excludeIds slicing so pagination page counts stay accurate
+  const totalCount = filtered.length;
 
   const excludeList = (typeof filters.excludeIds === 'string' ? filters.excludeIds.split(',') : Array.from(filters.excludeIds || [])).map(s => String(s).trim()).filter(Boolean);
   if (excludeList.length > 0) {
@@ -779,12 +1278,12 @@ export async function getCatalogItems(filters = {}) {
   // Sorting
   filtered.sort((a, b) => {
     if (sort === 'rating_desc') return (b.user_rating || 0) - (a.user_rating || 0);
-    if (sort === 'release_desc') return (b.release_year || 0) - (a.release_year || 0);
+    if (sort === 'release_desc' || sort === 'year_desc') return (b.release_year || 0) - (a.release_year || 0);
     if (sort === 'title_asc') return (a.title || '').localeCompare(b.title || '');
+    if (sort === 'progress_desc') return (b.current_episode || 0) - (a.current_episode || 0);
     return new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime();
   });
 
-  const totalCount = filtered.length;
   let result = filtered;
   if (limit !== undefined || page !== undefined) {
     const pageNum = Math.max(1, parseInt(page, 10) || 1);
@@ -794,16 +1293,20 @@ export async function getCatalogItems(filters = {}) {
   }
 
   const mapped = result.map(row => {
-    const totalSeasons = Math.max(row.total_seasons || 1, row.canonical_total_seasons || 1);
-    const seasonsCompleted = (row.seasons_completed !== null && row.seasons_completed !== undefined)
+    const isMovie = row.format === 'Movie' || row.media_type === 'Movie';
+    const totalSeasons = isMovie ? null : Math.max(row.total_seasons || 1, row.canonical_total_seasons || 1);
+    const seasonsCompleted = isMovie ? 0 : ((row.seasons_completed !== null && row.seasons_completed !== undefined)
       ? row.seasons_completed
-      : (row.user_status === 'Completed' ? totalSeasons : Math.max(0, (row.current_season || 1) - 1));
+      : (row.user_status === 'Completed' ? totalSeasons : Math.max(0, (row.current_season || 1) - 1)));
+    const cast = safeJsonParse(row.cast_json, []);
+    const mains = cast.filter(c => c.role === 'MAIN');
 
     return {
       id: row.id,
       canonicalId: row.canonical_id,
       mediaType: row.media_type,
-      format: row.format || (row.media_type === 'Movie' ? 'Movie' : 'Series'),
+      format: row.format || (isMovie ? 'Movie' : 'Series'),
+      isMovie,
       title: row.title,
       posterUrl: row.poster_url,
       backdropUrl: row.backdrop_url,
@@ -818,13 +1321,20 @@ export async function getCatalogItems(filters = {}) {
       currentEpisode: row.current_episode,
       totalEpisodes: row.total_episodes || row.canonical_total_episodes,
       notes: row.notes,
-      tags: JSON.parse(row.tags_json || '[]'),
+      tags: safeJsonParse(row.tags_json, []),
+      cast,
+      mainCharacters: (mains.length > 0 ? mains : cast).slice(0, 3).map(c => ({
+        name: c.character,
+        image: c.characterImage || c.actorImage || null,
+        role: c.role || 'MAIN',
+        actor: c.actor || null
+      })),
       startedAt: row.started_at,
       completedAt: row.completed_at,
       lastWatchedAt: row.last_watched_at,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
-      genres: JSON.parse(row.genres_json || '[]'),
+      genres: safeJsonParse(row.genres_json, []),
       synopsis: row.synopsis
     };
   });
@@ -889,18 +1399,43 @@ export async function getCatalogItemByCanonicalId(canonicalId, userId) {
 export async function upsertCatalogItem(item, userId) {
   const sql = getSql();
   const targetUserId = userId || item.userId || 'user_makisanis106';
-  const id = item.id || `cat_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+
+  let existing = null;
+  let safeId = item.id;
+  if (item.id) {
+    const ownerCheck = await sql`SELECT * FROM catalog_items WHERE id = ${item.id} LIMIT 1;`;
+    if (ownerCheck.length > 0) {
+      if (ownerCheck[0].user_id && ownerCheck[0].user_id !== targetUserId) {
+        safeId = null; // Prevent cross-tenant overwrite
+      } else {
+        existing = ownerCheck[0];
+      }
+    }
+  }
+  if (!existing && item.canonicalId) {
+    const byCanonical = await sql`
+      SELECT * FROM catalog_items
+      WHERE canonical_id = ${item.canonicalId} AND (user_id = ${targetUserId} OR user_id IS NULL)
+      LIMIT 1;
+    `;
+    existing = byCanonical[0] || null;
+  }
+
+  const id = existing ? existing.id : (safeId || `cat_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`);
   const now = new Date().toISOString();
 
-  const isMovie = item.mediaType === 'Movie' || item.format === 'Movie' || item.isMovie;
+  const isAnimeSource = (item.canonicalId && (item.canonicalId.startsWith('omni_ani_') || item.canonicalId.startsWith('omni_kitsu_'))) || item.mediaType === 'Anime';
+  const mediaType = isAnimeSource ? 'Anime' : (item.mediaType || existing?.media_type || 'Anime');
+  const isMovie = mediaType === 'Movie' || item.format === 'Movie' || item.isMovie;
+  const format = item.format || (isMovie ? 'Movie' : 'Series');
   const isStandaloneSeason = !isMovie && Boolean(
     item.isSeparateSeason ||
     /(?:\bSeason\s*[2-9]|\bSeason\s*\d{2,}|\b[2-9]\d*(?:st|nd|rd|th)\s*Season|\bFinal\s*Season|\bSeason\s*Final|\bPart\s*[2-9]|\bCour\s*[2-9]|\bS[2-9]\b|\b(?:II|III|IV|V|VI)\b)/i.test(item.title || '')
   );
 
-  const totalSeasonsVal = isMovie || isStandaloneSeason ? null : (item.totalSeasons !== undefined ? item.totalSeasons : 1);
-  const seasonsCompletedVal = isMovie || isStandaloneSeason ? 0 : (item.seasonsCompleted !== undefined ? item.seasonsCompleted : 0);
-  const currentSeasonVal = isMovie ? null : (item.currentSeason || (seasonsCompletedVal > 0 ? seasonsCompletedVal + 1 : 1));
+  const totalSeasonsVal = isMovie || isStandaloneSeason ? null : (item.totalSeasons !== undefined ? item.totalSeasons : (existing?.total_seasons || 1));
+  const seasonsCompletedVal = isMovie || isStandaloneSeason ? 0 : (item.seasonsCompleted !== undefined ? item.seasonsCompleted : (existing?.seasons_completed ?? 0));
+  const currentSeasonVal = isMovie ? null : (item.currentSeason || (existing?.current_season || (seasonsCompletedVal > 0 ? seasonsCompletedVal + 1 : 1)));
 
   let itemTags = [];
   if (Array.isArray(item.tags)) itemTags.push(...item.tags);
@@ -909,17 +1444,27 @@ export async function upsertCatalogItem(item, userId) {
       if (!itemTags.includes(g)) itemTags.push(g);
     }
   }
+  if (itemTags.length === 0 && existing?.tags_json) {
+    itemTags = safeJsonParse(existing.tags_json, []);
+  }
 
   if (item.canonicalId && Array.isArray(item.genres) && item.genres.length > 0) {
     try {
       await sql`
         INSERT INTO cached_media (id, media_type, format, title, genres_json, poster_url, backdrop_url, release_year, status, last_synced_at)
-        VALUES (${item.canonicalId}, ${item.mediaType || 'Series'}, ${item.format || 'Series'}, ${item.title}, ${JSON.stringify(item.genres)}, ${item.posterUrl || null}, ${item.backdropUrl || null}, ${item.releaseYear || null}, 'Ended', ${now})
+        VALUES (${item.canonicalId}, ${mediaType}, ${format}, ${item.title}, ${JSON.stringify(item.genres)}, ${item.posterUrl || null}, ${item.backdropUrl || null}, ${item.releaseYear || null}, 'Ended', ${now})
         ON CONFLICT (id) DO UPDATE SET
           genres_json = COALESCE(EXCLUDED.genres_json, cached_media.genres_json);
       `;
     } catch (e) {}
   }
+
+  const userRatingVal = item.userRating !== undefined ? item.userRating : (existing?.user_rating ?? null);
+  const currentEpisodeVal = item.currentEpisode !== undefined ? item.currentEpisode : (existing?.current_episode ?? 0);
+  const totalEpisodesVal = item.totalEpisodes !== undefined ? item.totalEpisodes : (existing?.total_episodes ?? null);
+  const notesVal = item.notes !== undefined ? item.notes : (existing?.notes ?? null);
+  const completedAt = (item.userStatus === 'Completed' && !existing?.completed_at) ? now : (item.completedAt || existing?.completed_at || null);
+  const startedAt = (item.userStatus === 'Watching' && !existing?.started_at) ? now : (item.startedAt || existing?.started_at || null);
 
   await sql`
     INSERT INTO catalog_items (
@@ -928,17 +1473,19 @@ export async function upsertCatalogItem(item, userId) {
       current_season, seasons_completed, total_seasons, current_episode, total_episodes, notes, tags_json,
       started_at, completed_at, last_watched_at, updated_at
     ) VALUES (
-      ${id}, ${item.canonicalId || id}, ${targetUserId}, ${item.mediaType}, ${item.format || 'Series'},
+      ${id}, ${item.canonicalId || id}, ${targetUserId}, ${mediaType}, ${format},
       ${item.title}, ${item.posterUrl || null}, ${item.backdropUrl || null},
       ${item.releaseYear || null}, ${item.userStatus || 'Want to Watch'},
-      ${item.isFavorite ? 1 : 0}, ${item.isRewatching ? 1 : 0}, ${item.userRating || null},
-      ${currentSeasonVal}, ${seasonsCompletedVal}, ${totalSeasonsVal}, ${item.currentEpisode || 0}, ${item.totalEpisodes || null},
-      ${item.notes || null}, ${JSON.stringify(itemTags)},
-      ${item.startedAt || null}, ${item.completedAt || null}, ${item.lastWatchedAt || null},
+      ${item.isFavorite ? 1 : 0}, ${item.isRewatching ? 1 : 0}, ${userRatingVal},
+      ${currentSeasonVal}, ${seasonsCompletedVal}, ${totalSeasonsVal}, ${currentEpisodeVal}, ${totalEpisodesVal},
+      ${notesVal}, ${JSON.stringify(itemTags)},
+      ${startedAt}, ${completedAt}, ${now},
       ${now}
     )
     ON CONFLICT (id) DO UPDATE SET
       user_id = COALESCE(EXCLUDED.user_id, catalog_items.user_id),
+      media_type = EXCLUDED.media_type,
+      format = EXCLUDED.format,
       user_status = EXCLUDED.user_status,
       is_favorite = EXCLUDED.is_favorite,
       is_rewatching = EXCLUDED.is_rewatching,
@@ -947,9 +1494,10 @@ export async function upsertCatalogItem(item, userId) {
       seasons_completed = EXCLUDED.seasons_completed,
       total_seasons = COALESCE(EXCLUDED.total_seasons, catalog_items.total_seasons),
       current_episode = EXCLUDED.current_episode,
+      total_episodes = COALESCE(EXCLUDED.total_episodes, catalog_items.total_episodes),
       notes = EXCLUDED.notes,
       tags_json = EXCLUDED.tags_json,
-      started_at = EXCLUDED.started_at,
+      started_at = COALESCE(EXCLUDED.started_at, catalog_items.started_at),
       completed_at = EXCLUDED.completed_at,
       last_watched_at = EXCLUDED.last_watched_at,
       updated_at = EXCLUDED.updated_at;
@@ -998,6 +1546,13 @@ export async function toggleEpisodeProgress(catalogItemId, seasonNumber, episode
   const sql = getSql();
   const now = new Date().toISOString();
   const targetUserId = userId || 'user_makisanis106';
+
+  const owned = await sql`
+    SELECT id FROM catalog_items
+    WHERE id = ${catalogItemId} AND (user_id = ${targetUserId} OR user_id IS NULL)
+    LIMIT 1;
+  `;
+  if (!owned || owned.length === 0) return null;
 
   if (isWatched) {
     await sql`
@@ -1051,8 +1606,17 @@ export async function batchSetSeasonProgress(catalogItemId, seasonNumber, episod
   const now = new Date().toISOString();
   const targetUserId = userId || 'user_makisanis106';
 
+  const owned = await sql`
+    SELECT id, seasons_completed FROM catalog_items
+    WHERE id = ${catalogItemId} AND (user_id = ${targetUserId} OR user_id IS NULL)
+    LIMIT 1;
+  `;
+  if (!owned || owned.length === 0) return null;
+
+  const epArray = Array.isArray(episodes) ? episodes : [];
+
   if (isWatched) {
-    for (const ep of episodes) {
+    for (const ep of epArray) {
       await sql`
         INSERT INTO catalog_episode_progress (user_id, catalog_item_id, season_number, episode_number, is_watched, watched_at)
         VALUES (${targetUserId}, ${catalogItemId}, ${seasonNumber}, ${ep}, 1, ${now})
@@ -1062,35 +1626,62 @@ export async function batchSetSeasonProgress(catalogItemId, seasonNumber, episod
           watched_at = EXCLUDED.watched_at;
       `;
     }
+    const maxEp = epArray.length > 0 ? Math.max(...epArray) : 0;
+    const newSeasonsCompleted = Math.max(owned[0].seasons_completed || 0, seasonNumber);
+    await sql`
+      UPDATE catalog_items
+      SET current_season = ${seasonNumber},
+          seasons_completed = ${newSeasonsCompleted},
+          current_episode = GREATEST(COALESCE(current_episode, 0), ${maxEp}),
+          last_watched_at = ${now},
+          updated_at = ${now}
+      WHERE id = ${catalogItemId} AND (user_id = ${targetUserId} OR user_id IS NULL);
+    `;
   } else {
-    for (const ep of episodes) {
-      await sql`
-        DELETE FROM catalog_episode_progress
-        WHERE catalog_item_id = ${catalogItemId} AND season_number = ${seasonNumber} AND episode_number = ${ep}
-          AND (user_id = ${targetUserId} OR user_id IS NULL);
-      `;
+    await sql`
+      DELETE FROM catalog_episode_progress
+      WHERE catalog_item_id = ${catalogItemId} AND season_number = ${seasonNumber}
+        AND (user_id = ${targetUserId} OR user_id IS NULL);
+    `;
+    const maxProg = await sql`
+      SELECT MAX(episode_number)::int as max_ep, MAX(season_number)::int as max_season
+      FROM catalog_episode_progress
+      WHERE catalog_item_id = ${catalogItemId} AND (user_id = ${targetUserId} OR user_id IS NULL) AND is_watched = 1;
+    `;
+    let newSeasonsCompleted = owned[0].seasons_completed || 0;
+    if (newSeasonsCompleted >= seasonNumber) {
+      newSeasonsCompleted = Math.max(0, seasonNumber - 1);
     }
+    await sql`
+      UPDATE catalog_items
+      SET current_season = ${maxProg[0]?.max_season || 1},
+          seasons_completed = ${newSeasonsCompleted},
+          current_episode = ${maxProg[0]?.max_ep || 0},
+          updated_at = ${now}
+      WHERE id = ${catalogItemId} AND (user_id = ${targetUserId} OR user_id IS NULL);
+    `;
   }
 
-  return { success: true, catalogItemId, seasonNumber, isWatched };
+  return getCatalogItem(catalogItemId, targetUserId);
 }
 
 export async function getCatalogStats(userId) {
   const sql = getSql();
   const targetUserId = userId || 'user_makisanis106';
-  const rows = await sql`
-    SELECT ci.id, ci.title, ci.user_status, ci.media_type, ci.user_rating, ci.is_favorite,
-           ci.canonical_id, cm.genres_json, cm.poster_url, cm.rating as global_rating
-    FROM catalog_items ci
-    LEFT JOIN cached_media cm ON ci.canonical_id = cm.id OR ci.id = cm.id
-    WHERE ci.user_id = ${targetUserId} OR ci.user_id IS NULL;
-  `;
-
-  const epRows = await sql`
-    SELECT COUNT(*)::int as cnt 
-    FROM catalog_episode_progress 
-    WHERE is_watched = 1 AND (user_id = ${targetUserId} OR user_id IS NULL);
-  `;
+  const [rows, epRows] = await Promise.all([
+    sql`
+      SELECT ci.id, ci.title, ci.user_status, ci.media_type, ci.user_rating, ci.is_favorite,
+             ci.canonical_id, cm.genres_json, cm.poster_url, cm.rating as global_rating
+      FROM catalog_items ci
+      LEFT JOIN cached_media cm ON ci.canonical_id = cm.id OR ci.id = cm.id
+      WHERE ci.user_id = ${targetUserId} OR ci.user_id IS NULL;
+    `,
+    sql`
+      SELECT COUNT(*)::int as cnt 
+      FROM catalog_episode_progress 
+      WHERE is_watched = 1 AND (user_id = ${targetUserId} OR user_id IS NULL);
+    `
+  ]);
 
   const totalTitles = rows.length;
   const statusCounts = {};
@@ -1226,41 +1817,42 @@ export async function getCatalogStats(userId) {
 
 export async function getCatalogRecommendations(userId) {
   const sql = getSql();
-  const favorites = userId
-    ? await sql`
-        SELECT ci.id, ci.title, ci.user_rating, ci.is_favorite, ci.media_type, ci.canonical_id,
-               cm.genres_json, cm.related_json as related_media_json, cm.rating as global_rating
-        FROM catalog_items ci
-        LEFT JOIN cached_media cm ON ci.canonical_id = cm.id OR ci.id = cm.id
-        WHERE (ci.user_id = ${userId} OR ci.user_id IS NULL) AND (ci.user_rating >= 9 OR ci.is_favorite = 1)
-        ORDER BY ci.user_rating DESC, ci.updated_at DESC
-        LIMIT 10;
-      `
-    : await sql`
-        SELECT ci.id, ci.title, ci.user_rating, ci.is_favorite, ci.media_type, ci.canonical_id,
-               cm.genres_json, cm.related_json as related_media_json, cm.rating as global_rating
-        FROM catalog_items ci
-        LEFT JOIN cached_media cm ON ci.canonical_id = cm.id OR ci.id = cm.id
-        WHERE ci.user_rating >= 9 OR ci.is_favorite = 1
-        ORDER BY ci.user_rating DESC, ci.updated_at DESC
-        LIMIT 10;
-      `;
+  const targetUserId = userId || 'user_makisanis106';
+  let favorites = await sql`
+    SELECT ci.id, ci.title, ci.user_rating, ci.is_favorite, ci.media_type, ci.canonical_id,
+           cm.genres_json, cm.related_json as related_media_json, cm.rating as global_rating
+    FROM catalog_items ci
+    LEFT JOIN cached_media cm ON ci.canonical_id = cm.id OR ci.id = cm.id
+    WHERE (ci.user_id = ${targetUserId} OR ci.user_id IS NULL) AND (ci.user_rating >= 9 OR ci.is_favorite = 1)
+    ORDER BY ci.user_rating DESC, ci.updated_at DESC
+    LIMIT 10;
+  `;
 
-  const existingRows = userId
-    ? await sql`SELECT id, canonical_id FROM catalog_items WHERE user_id = ${userId} OR user_id IS NULL;`
-    : await sql`SELECT id, canonical_id FROM catalog_items;`;
+  if (favorites.length === 0) {
+    favorites = await sql`
+      SELECT ci.id, ci.title, ci.user_rating, ci.is_favorite, ci.media_type, ci.canonical_id,
+             cm.genres_json, cm.related_json as related_media_json, cm.rating as global_rating
+      FROM catalog_items ci
+      LEFT JOIN cached_media cm ON ci.canonical_id = cm.id OR ci.id = cm.id
+      WHERE (ci.user_id = ${targetUserId} OR ci.user_id IS NULL)
+      ORDER BY ci.user_rating DESC, ci.updated_at DESC
+      LIMIT 5;
+    `;
+  }
+
+  const existingRows = await sql`
+    SELECT id, canonical_id FROM catalog_items WHERE user_id = ${targetUserId} OR user_id IS NULL;
+  `;
 
   const existingCatalogIds = new Set(existingRows.flatMap((r) => [r.id, r.canonical_id].filter(Boolean)));
   const recommendations = [];
   const seenIds = new Set();
 
   for (const fav of favorites) {
-    let related = [];
-    try { related = JSON.parse(fav.related_media_json || '[]'); } catch (e) {}
-    let favGenres = [];
-    try { favGenres = JSON.parse(fav.genres_json || '[]'); } catch (e) {}
-
+    const related = safeJsonParse(fav.related_media_json, []);
+    const favGenres = safeJsonParse(fav.genres_json, []);
     const sourceRating = fav.user_rating || 10;
+
     for (const rel of related) {
       if (!rel || !rel.id || seenIds.has(rel.id) || existingCatalogIds.has(rel.id)) continue;
       seenIds.add(rel.id);
@@ -1280,49 +1872,119 @@ export async function getCatalogRecommendations(userId) {
       });
       if (recommendations.length >= 24) break;
     }
+
+    if (favGenres.length > 0 && recommendations.length < 24) {
+      const topGenre = favGenres[0];
+      const genreMatches = await sql`
+        SELECT id, title, poster_url, backdrop_url, media_type, rating, genres_json
+        FROM cached_media
+        WHERE genres_json LIKE ${`%${topGenre}%`} AND rating >= 7.5
+        ORDER BY popularity_score DESC, rating DESC
+        LIMIT 10;
+      `;
+      for (const gm of genreMatches) {
+        if (seenIds.has(gm.id) || existingCatalogIds.has(gm.id)) continue;
+        seenIds.add(gm.id);
+        recommendations.push({
+          id: gm.id,
+          title: gm.title,
+          posterUrl: gm.poster_url,
+          backdropUrl: gm.backdrop_url,
+          mediaType: gm.media_type,
+          rating: gm.rating,
+          genres: safeJsonParse(gm.genres_json, []),
+          sourceTitle: fav.title,
+          sourceRating,
+          matchScore: 92,
+          matchReason: `High-rated ${topGenre} match for fans of ${fav.title}`,
+          matchTags: [`${topGenre}`, ...(favGenres.slice(1, 2))]
+        });
+        if (recommendations.length >= 24) break;
+      }
+    }
   }
 
   return recommendations.slice(0, 24);
 }
 
-export async function exportCatalogData() {
+export async function exportCatalogData(userId) {
   const sql = getSql();
-  const items = await sql`SELECT * FROM catalog_items;`;
-  const progress = await sql`SELECT * FROM catalog_episode_progress;`;
-  const mirrors = await sql`SELECT * FROM mirror_sources;`;
+  const targetUserId = userId || 'user_makisanis106';
+  const catalog = await sql`SELECT * FROM catalog_items WHERE user_id = ${targetUserId} OR user_id IS NULL;`;
+  const progress = await sql`SELECT * FROM catalog_episode_progress WHERE user_id = ${targetUserId} OR user_id IS NULL;`;
 
   return {
     version: '2.0.0',
     exportedAt: new Date().toISOString(),
-    catalogItems: items,
-    episodeProgress: progress,
-    mirrors
+    catalog,
+    progress
   };
 }
 
-export async function importCatalogData(payload) {
-  if (!payload || !Array.isArray(payload.catalogItems)) {
+export async function importCatalogData(payload, userId) {
+  const catalogList = payload?.catalog || payload?.catalogItems;
+  if (!payload || !Array.isArray(catalogList)) {
     throw new Error('Invalid catalog backup payload');
   }
 
   const sql = getSql();
-  for (const item of payload.catalogItems) {
-    await upsertCatalogItem(item);
+  const targetUserId = userId || 'user_makisanis106';
+  const idMap = new Map();
+
+  for (const item of catalogList) {
+    const parsedTags = typeof item.tags_json === 'string'
+      ? safeJsonParse(item.tags_json, [])
+      : (Array.isArray(item.tags) ? item.tags : []);
+
+    const saved = await upsertCatalogItem({
+      id: item.id,
+      canonicalId: item.canonical_id || item.canonicalId || item.id,
+      mediaType: item.media_type || item.mediaType,
+      format: item.format,
+      title: item.title,
+      posterUrl: item.poster_url || item.posterUrl,
+      backdropUrl: item.backdrop_url || item.backdropUrl,
+      releaseYear: item.release_year || item.releaseYear,
+      userStatus: item.user_status || item.userStatus,
+      isFavorite: Boolean(item.is_favorite || item.isFavorite),
+      isRewatching: Boolean(item.is_rewatching || item.isRewatching),
+      userRating: item.user_rating ?? item.userRating,
+      currentSeason: item.current_season || item.currentSeason,
+      seasonsCompleted: item.seasons_completed ?? item.seasonsCompleted,
+      totalSeasons: item.total_seasons || item.totalSeasons,
+      currentEpisode: item.current_episode ?? item.currentEpisode,
+      totalEpisodes: item.total_episodes ?? item.totalEpisodes,
+      notes: item.notes,
+      tags: parsedTags
+    }, targetUserId);
+    if (item.id && saved?.id) idMap.set(item.id, saved.id);
   }
 
-  if (Array.isArray(payload.episodeProgress)) {
-    for (const p of payload.episodeProgress) {
-      await toggleEpisodeProgress(p.catalog_item_id, p.season_number, p.episode_number, Boolean(p.is_watched));
+  const progressList = payload.progress || payload.episodeProgress;
+  if (Array.isArray(progressList)) {
+    for (const p of progressList) {
+      const rawItemId = p.catalog_item_id || p.catalogItemId;
+      const targetItemId = idMap.get(rawItemId) || rawItemId;
+      await toggleEpisodeProgress(
+        targetItemId,
+        p.season_number || p.seasonNumber,
+        p.episode_number || p.episodeNumber,
+        Boolean(p.is_watched !== undefined ? p.is_watched : true),
+        targetUserId
+      );
     }
   }
 
-  return { success: true, count: payload.catalogItems.length };
+  return { success: true, importedCount: catalogList.length, count: catalogList.length };
 }
 
 export async function getAllMirrorSources() {
+  if (mirrorCache.data && Date.now() < mirrorCache.expiresAt) {
+    return mirrorCache.data;
+  }
   const sql = getSql();
   const rows = await sql`SELECT * FROM mirror_sources ORDER BY sort_order ASC, name ASC;`;
-  return rows.map(r => ({
+  const mapped = rows.map(r => ({
     id: r.id,
     name: r.name,
     category: r.category,
@@ -1330,7 +1992,7 @@ export async function getAllMirrorSources() {
     quality: r.quality,
     audio: r.audio,
     currentDomain: r.current_domain,
-    candidateDomains: JSON.parse(r.candidate_domains || '[]'),
+    candidateDomains: safeJsonParse(r.candidate_domains, []),
     searchTemplate: r.search_template,
     directUrlTemplate: r.direct_url_template,
     status: r.status,
@@ -1340,6 +2002,8 @@ export async function getAllMirrorSources() {
     statusNote: r.status_note,
     sortOrder: r.sort_order
   }));
+  mirrorCache = { data: mapped, expiresAt: Date.now() + MIRROR_CACHE_TTL_MS };
+  return mapped;
 }
 
 export async function updateMirrorSourceDomain(id, currentDomain, status, latencyMs, statusNote) {
@@ -1355,6 +2019,7 @@ export async function updateMirrorSourceDomain(id, currentDomain, status, latenc
         updated_at = ${now}
     WHERE id = ${id};
   `;
+  invalidateMirrorCache();
 }
 
 export async function updateMirrorStatus(id, status, latencyMs, statusNote) {
@@ -1369,6 +2034,7 @@ export async function updateMirrorStatus(id, status, latencyMs, statusNote) {
         updated_at = ${now}
     WHERE id = ${id};
   `;
+  invalidateMirrorCache();
 }
 
 export async function upsertMirrorSource(item) {
@@ -1402,11 +2068,13 @@ export async function upsertMirrorSource(item) {
       sort_order = EXCLUDED.sort_order,
       updated_at = EXCLUDED.updated_at;
   `;
+  invalidateMirrorCache();
 }
 
 export async function deleteMirrorSourceItem(id) {
   const sql = getSql();
   await sql`DELETE FROM mirror_sources WHERE id = ${id};`;
+  invalidateMirrorCache();
   return { success: true };
 }
 
@@ -1460,13 +2128,14 @@ export async function getDistinctCharacters({ limit = 25 } = {}) {
     .slice(0, limit);
 }
 
-export async function getCatalogCharacters({ limit = 25 } = {}) {
+export async function getCatalogCharacters({ limit = 25, userId } = {}) {
   const sql = getSql();
+  const targetUserId = userId || 'user_makisanis106';
   const rows = await sql`
     SELECT cm.cast_json, cm.poster_url, ci.title
     FROM catalog_items ci
     JOIN cached_media cm ON ci.canonical_id = cm.id OR ci.id = cm.id
-    WHERE cm.cast_json IS NOT NULL AND cm.cast_json != '[]'
+    WHERE (ci.user_id = ${targetUserId} OR ci.user_id IS NULL) AND cm.cast_json IS NOT NULL AND cm.cast_json != '[]'
     LIMIT 200;
   `;
 

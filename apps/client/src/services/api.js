@@ -337,6 +337,12 @@ export async function updateSeasonsCompleted(catalogItemId, { seasonsCompleted, 
   return res.json();
 }
 
+export async function exportCatalogBackup() {
+  const res = await authFetch(`${BASE_CATALOG}/backup/export`);
+  if (!res.ok) throw new Error(`Failed to export backup: ${res.statusText}`);
+  return res.blob();
+}
+
 export async function importCatalogBackup(backupData) {
   const res = await authFetch(`${BASE_CATALOG}/backup/import`, {
     method: 'POST',

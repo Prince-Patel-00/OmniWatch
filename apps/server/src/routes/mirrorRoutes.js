@@ -77,11 +77,7 @@ router.get('/sources-for-episode', async (req, res) => {
   }
 });
 
-/**
- * POST /api/mirrors/check
- * Triggers on-demand health verification for all mirrors or a single mirror by ID
- */
-router.post('/check', async (req, res) => {
+async function handleMirrorHealthCheck(req, res) {
   try {
     const { id } = req.body || {};
 
@@ -112,7 +108,27 @@ router.post('/check', async (req, res) => {
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
+}
+
+/**
+ * GET /api/mirrors/check
+ * Supports Vercel Cron GET invocations to run periodic mirror health checks
+ */
+router.get('/check', async (req, res) => {
+  if (process.env.CRON_SECRET) {
+    const authHeader = req.headers.authorization;
+    if (authHeader !== `Bearer ${process.env.CRON_SECRET}`) {
+      return res.status(401).json({ success: false, error: 'Unauthorized cron invocation' });
+    }
+  }
+  return handleMirrorHealthCheck(req, res);
 });
+
+/**
+ * POST /api/mirrors/check
+ * Triggers on-demand health verification for all mirrors or a single mirror by ID
+ */
+router.post('/check', handleMirrorHealthCheck);
 
 /**
  * POST /api/mirrors/probe

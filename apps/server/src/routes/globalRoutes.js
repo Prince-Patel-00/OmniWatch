@@ -160,11 +160,25 @@ router.post('/media/:id/refresh', async (req, res) => {
   }
 });
 
+function isValidHttpUrl(value) {
+  if (!value || typeof value !== 'string') return false;
+  try {
+    const parsed = new URL(value.trim());
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 // POST /api/global/media/:id/sources (Add custom mirror link)
 router.post('/media/:id/sources', async (req, res) => {
   try {
     const { id } = req.params;
-    const updated = await addMediaSource(id, req.body);
+    const payload = req.body || {};
+    if (!isValidHttpUrl(payload.url)) {
+      return res.status(400).json({ success: false, error: 'A valid http:// or https:// mirror URL is required.' });
+    }
+    const updated = await addMediaSource(id, { ...payload, url: payload.url.trim() });
     if (!updated) {
       return res.status(404).json({ success: false, error: 'Media not found' });
     }

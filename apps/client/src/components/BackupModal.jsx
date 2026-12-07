@@ -1,15 +1,31 @@
 import React, { useState } from 'react';
 import { X, Download, Upload, CheckCircle, AlertCircle, FileText } from 'lucide-react';
-import { importCatalogBackup } from '../services/api.js';
+import { exportCatalogBackup, importCatalogBackup } from '../services/api.js';
 
 export default function BackupModal({ isOpen, onClose, onRefreshData, onShowToast }) {
   const [importing, setImporting] = useState(false);
+  const [exporting, setExporting] = useState(false);
 
   if (!isOpen) return null;
 
-  const handleDownloadBackup = () => {
-    window.open('/api/catalog/backup/export', '_blank');
-    onShowToast?.('Exporting catalog backup...', 'info');
+  const handleDownloadBackup = async () => {
+    try {
+      setExporting(true);
+      const blob = await exportCatalogBackup();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `omniwatch-backup-${Date.now()}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      onShowToast?.('Catalog backup downloaded!', 'success');
+    } catch (err) {
+      onShowToast?.(`Export failed: ${err.message}`, 'error');
+    } finally {
+      setExporting(false);
+    }
   };
 
   const handleFileUpload = async (e) => {
@@ -81,10 +97,11 @@ export default function BackupModal({ isOpen, onClose, onRefreshData, onShowToas
             </div>
             <button
               onClick={handleDownloadBackup}
-              className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-red-600 hover:bg-red-500 text-white text-xs font-bold shrink-0 transition-colors shadow-md shadow-red-950/40"
+              disabled={exporting}
+              className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-red-600 hover:bg-red-500 disabled:opacity-50 text-white text-xs font-bold shrink-0 transition-colors shadow-md shadow-red-950/40"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>Export</span>
+              <span>{exporting ? 'Exporting...' : 'Export'}</span>
             </button>
           </div>
 

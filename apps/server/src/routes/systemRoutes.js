@@ -1,13 +1,14 @@
 import express from 'express';
 import { orchestrator } from '../providers/ProviderOrchestrator.js';
 import { getCatalogStats } from '../db.js';
+import { authMiddleware } from '../auth.js';
 
 const router = express.Router();
 
-router.get('/status', async (req, res) => {
+router.get('/status', authMiddleware, async (req, res) => {
   try {
     const providers = orchestrator.getProviderStatus();
-    const stats = await getCatalogStats();
+    const stats = req.userId ? await getCatalogStats(req.userId) : { totalTitles: 0, watchedEpisodesCount: 0 };
     const isNeon = Boolean(process.env.DATABASE_URL || process.env.POSTGRES_URL);
 
     res.json({

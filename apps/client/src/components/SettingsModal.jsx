@@ -31,8 +31,6 @@ import {
 } from '../services/api.js';
 
 export default function SettingsModal({ isOpen, onClose, systemStatus }) {
-  if (!isOpen) return null;
-
   const [activeTab, setActiveTab] = useState('mirrors'); // 'mirrors' | 'system'
 
   // Mirror Registry State
@@ -81,6 +79,8 @@ export default function SettingsModal({ isOpen, onClose, systemStatus }) {
       loadMirrors();
     }
   }, [isOpen]);
+
+  if (!isOpen) return null;
 
   // Flash temporary feedback message
   const showMessage = (msg) => {

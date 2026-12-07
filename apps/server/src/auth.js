@@ -1,9 +1,18 @@
 import crypto from 'node:crypto';
 
-const JWT_SECRET = process.env.JWT_SECRET || process.env.AUTH_JWT_SECRET || 'omniwatch-jwt-secret-2026-secure-salt';
+const DEV_FALLBACK_JWT_SECRET = 'omniwatch-jwt-secret-2026-secure-salt';
+
+function getJwtSecret() {
+  const configured = process.env.JWT_SECRET || process.env.AUTH_JWT_SECRET;
+  if (configured) return configured;
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('JWT_SECRET or AUTH_JWT_SECRET environment variable must be configured in production');
+  }
+  return DEV_FALLBACK_JWT_SECRET;
+}
 
 if (process.env.NODE_ENV === 'production' && !process.env.JWT_SECRET && !process.env.AUTH_JWT_SECRET) {
-  console.warn('⚠️ [Security] JWT_SECRET is not set in production environment variables. Using default fallback.');
+  console.error('🚨 [Security] JWT_SECRET is not set in production environment variables. Auth endpoints will reject token operations.');
 }
 
 export const DEFAULT_USER_ID = 'user_makisanis106';
@@ -50,7 +59,7 @@ export function signToken(payload, expiresInSeconds = 30 * 24 * 3600) {
   const pB64 = toBase64Url(fullPayload);
 
   const signature = crypto
-    .createHmac('sha256', JWT_SECRET)
+    .createHmac('sha256', getJwtSecret())
     .update(`${hB64}.${pB64}`)
     .digest('base64url');
 
@@ -66,8 +75,25 @@ export function verifyToken(token) {
   if (parts.length !== 3) return null;
 
   const [hB64, pB64, signature] = parts;
+  let secret;
+  try {
+    secret = getJwtSecret();
+  } catch (err) {
+    return null;
+  }
+
+  let header;
+  try {
+    header = JSON.parse(Buffer.from(hB64, 'base64url').toString('utf8'));
+  } catch (err) {
+    return null;
+  }
+  if (!header || header.alg !== 'HS256' || (header.typ && header.typ !== 'JWT')) {
+    return null;
+  }
+
   const expectedSig = crypto
-    .createHmac('sha256', JWT_SECRET)
+    .createHmac('sha256', secret)
     .update(`${hB64}.${pB64}`)
     .digest('base64url');
 

@@ -34,29 +34,50 @@ export async function probeDomain(domain) {
   const startTime = performance.now();
 
   try {
-    const res = await fetch(url, {
-      method: 'GET',
-      headers: {
-        'User-Agent': USER_AGENT,
-        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        'Accept-Language': 'en-US,en;q=0.9'
-      },
-      // Use follow so standard HTTPS/subdomain redirects complete, but we don't blindly switch domains
-      redirect: 'follow',
-      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS)
-    });
+    let currentUrl = url;
+    let res = null;
+    const maxRedirects = 3;
+
+    for (let hop = 0; hop <= maxRedirects; hop++) {
+      res = await fetch(currentUrl, {
+        method: 'GET',
+        headers: {
+          'User-Agent': USER_AGENT,
+          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9'
+        },
+        // Manually validate redirect targets to prevent SSRF via open redirects to internal/metadata hosts
+        redirect: 'manual',
+        signal: AbortSignal.timeout(PROBE_TIMEOUT_MS)
+      });
+
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers.get('location');
+        if (!location) break;
+        const nextUrl = new URL(location, currentUrl);
+        if ((nextUrl.protocol !== 'https:' && nextUrl.protocol !== 'http:') || !isSafePublicDomain(nextUrl.hostname)) {
+          return {
+            isWorking: false,
+            latencyMs: Math.round(performance.now() - startTime),
+            status: 'Offline',
+            error: 'Blocked unsafe redirect target'
+          };
+        }
+        currentUrl = nextUrl.toString();
+        continue;
+      }
+      break;
+    }
 
     const latencyMs = Math.round(performance.now() - startTime);
 
     // Any HTTP status code < 500 indicates the domain is alive and server is reachable
     // (Note: 403 is Cloudflare/anti-bot protection, which confirms the domain is alive)
-    if (res.status < 500) {
+    if (res && res.status < 500) {
       let candidateRedirect = null;
       try {
-        if (res.url) {
-          const finalUrl = new URL(res.url);
-          candidateRedirect = finalUrl.hostname.replace(/^www\./, '');
-        }
+        const finalUrl = new URL(res.url || currentUrl);
+        candidateRedirect = finalUrl.hostname.replace(/^www\./, '');
       } catch (e) {}
 
       return {

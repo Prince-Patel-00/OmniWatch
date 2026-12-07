@@ -44,6 +44,17 @@ import { addMediaSource, deleteMediaSource, checkMirrorsHealth, getMediaDetail }
 // Safe YouTube video key regex
 const YOUTUBE_KEY_REGEX = /^[a-zA-Z0-9_-]{6,15}$/;
 
+function getSafeExternalUrl(url) {
+  if (!url || typeof url !== 'string') return '#';
+  try {
+    const parsed = new URL(url.trim());
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.toString();
+    }
+  } catch (e) {}
+  return '#';
+}
+
 export default function MediaDetailModal({
   media,
   catalogEntry = null,
@@ -106,13 +117,13 @@ export default function MediaDetailModal({
       const res = await checkMirrorsHealth();
       if (res && res.data) {
         setMirrorRegistry(res.data);
-        if (typeof onRefreshMedia === 'function') {
-          await onRefreshMedia();
+        if (typeof onRefreshMedia === 'function' && media?.id) {
+          await onRefreshMedia(media.id);
         } else if (media?.id) {
           try {
             const freshMedia = await getMediaDetail(media.id);
-            if (freshMedia && freshMedia.media) {
-              setSourcesList(getMergedSources(freshMedia.media));
+            if (freshMedia && freshMedia.data) {
+              setSourcesList(getMergedSources(freshMedia.data));
             }
           } catch (e) {
             const updated = generateDefaultMirrors(media, res.data);
@@ -418,14 +429,16 @@ export default function MediaDetailModal({
 
   const handleAddSource = async (e) => {
     e.preventDefault();
-    if (!newSourceForm.url?.trim()) {
-      onShowToast?.('Please enter a valid mirror link URL', 'error');
+    const trimmedUrl = newSourceForm.url?.trim() || '';
+    const safeUrl = getSafeExternalUrl(trimmedUrl);
+    if (!trimmedUrl || safeUrl === '#') {
+      onShowToast?.('Please enter a valid http:// or https:// mirror link URL', 'error');
       return;
     }
     const newEntry = {
       id: `custom_${Date.now()}`,
       sourceName: newSourceForm.sourceName?.trim() || 'Custom Mirror',
-      url: newSourceForm.url.trim(),
+      url: safeUrl,
       type: newSourceForm.type || 'Stream',
       quality: newSourceForm.quality || '1080p WebRip',
       audio: newSourceForm.audio || 'Multi-Audio',
@@ -1181,7 +1194,7 @@ export default function MediaDetailModal({
                         {/* Action Buttons Row */}
                         <div className="flex items-center gap-2 pt-1 w-full">
                           <a
-                            href={source.url}
+                            href={getSafeExternalUrl(source.url)}
                             target="_blank"
                             rel="noopener noreferrer"
                             className={`font-bold py-2 sm:py-2.5 px-3 sm:px-5 rounded-xl flex-1 flex items-center justify-center gap-1.5 sm:gap-2 shadow-md hover:scale-[1.01] active:scale-[0.99] transition-all text-xs sm:text-sm min-w-0 ${
