@@ -1,107 +1,58 @@
 # OmniWatch — Vercel Production Deployment Guide
 
-This guide provides end-to-end instructions for hosting **OmniWatch** on **Vercel** with **Neon Serverless PostgreSQL** and automated GitHub CI/CD deployments.
+This guide provides end-to-end instructions for hosting **OmniWatch** on **Vercel** with **Neon Serverless PostgreSQL**, automated GitHub CI/CD deployments, and scheduled Vercel Cron jobs.
 
 ---
 
 ## Architecture Overview
 
-OmniWatch runs on Vercel as a hybrid full-stack application:
-- **Frontend SPA:** Built with React + Vite (`apps/client`), compiled to `apps/client/dist` and distributed globally via Vercel Edge Network.
-- **Serverless API:** Powered by Express (`apps/server`), wrapped via `api/index.js` and executed as a Vercel Serverless Function servicing `/api/(.*)`.
-- **Database:** Neon Serverless PostgreSQL with connection pooling (`@neondatabase/serverless`), ensuring zero local disk dependencies and resilience across serverless cold starts.
-- **Scheduled Tasks:** Automated mirror health checks triggered every 6 hours via Vercel Cron Jobs (`/api/mirrors/check`).
+- **Frontend SPA:** Built with React + Vite (`apps/client`), compiled to `apps/client/dist` and distributed via Vercel Edge Network.
+- **Serverless API:** Powered by Express (`apps/server/src/app.js`), wrapped via `api/index.js` for `/api/(.*)` serverless invocations.
+- **Database:** Neon Serverless PostgreSQL with connection pooling (`@neondatabase/serverless`) and cached `initDB()` schema bootstrap.
+- **Scheduled Cron Jobs (`vercel.json`):**
+  - `GET /api/mirrors/check` (`0 4 * * *` — Daily at 04:00 UTC)
+  - `GET /api/cache/warm` (`0 5 * * *` — Daily at 05:00 UTC)
 
 ---
 
 ## Pre-Requisites
 
-1. **GitHub Repository:** Push your code to your GitHub repo (e.g., `https://github.com/Prince-Patel-00/OmniWatch`).
-2. **Neon PostgreSQL Database:**
-   - Sign up or log into [Neon Console](https://console.neon.tech).
-   - Create a project (or use your existing branch).
-   - Copy your **Pooled Connection String** (`postgresql://...-pooler....neon.tech/neondb?sslmode=require`).
-3. **TMDB API Key:**
-   - Free API Key from [The Movie Database](https://www.themoviedb.org/settings/api).
+1. **GitHub Repository:** Code pushed to `main` (e.g., `https://github.com/Prince-Patel-00/OmniWatch`).
+2. **Neon PostgreSQL Database:** Pooled connection string (`postgresql://...-pooler....neon.tech/neondb?sslmode=require`) from [Neon Console](https://console.neon.tech).
+3. **TMDB API Key:** Free API v3 key from [The Movie Database](https://www.themoviedb.org/settings/api) (optional for Anime/TVMaze, required for Movies & JustWatch).
 
 ---
 
 ## Step-by-Step Vercel Setup
 
 ### Step 1: Import Project in Vercel Dashboard
-1. Log into [vercel.com](https://vercel.com) and navigate to your Dashboard.
-2. Click **Add New...** → **Project**.
-3. Under **Import Git Repository**, select **`Prince-Patel-00/OmniWatch`** and click **Import**.
+1. Log into [vercel.com](https://vercel.com) → **Add New...** → **Project**.
+2. Import **`Prince-Patel-00/OmniWatch`**.
 
-### Step 2: Configure Project Settings
-In the **Configure Project** screen:
-- **Project Name:** `omniwatch` (or your preferred name).
-- **Framework Preset:** Select **Vite** (or leave Default, as `vercel.json` configures this).
-- **Root Directory:** Leave as `./` (the root of the repository).
-- **Build and Output Settings:** Leave default (these are automatically controlled by `vercel.json`):
-  - *Build Command:* `npm run build --workspace=apps/client`
-  - *Output Directory:* `apps/client/dist`
-  - *Install Command:* `npm install`
+### Step 2: Build Settings (Auto-configured by `vercel.json`)
+- **Framework Preset:** `vite`
+- **Root Directory:** `./`
+- **Build Command:** `npm run build --workspace=apps/client`
+- **Output Directory:** `apps/client/dist`
 
-### Step 3: Configure Environment Variables
-Expand the **Environment Variables** section and add the following keys:
+### Step 3: Environment Variables
+Configure in Vercel **Project Settings → Environment Variables**:
 
 | Variable Name | Required | Example / Description |
 |---|---|---|
-| `DATABASE_URL` | **Yes** | `postgresql://neondb_owner:***@ep-***-pooler.region.aws.neon.tech/neondb?sslmode=require` (Pooled connection) |
-| `DATABASE_URL_UNPOOLED` | Optional | Direct unpooled connection string for migrations |
-| `TMDB_API_KEY` | **Yes** | Your 32-character TMDB v3 API Key |
-| `JWT_SECRET` | **Yes** | Random 32+ character string for token signing (e.g. generated via `openssl rand -hex 32`) |
+| `DATABASE_URL` | **Yes** | Pooled Neon connection string (`...-pooler...neon.tech/neondb?sslmode=require`) |
+| `DATABASE_URL_UNPOOLED` | Optional | Direct unpooled Neon connection string |
+| `TMDB_API_KEY` | Recommended | TMDB v3 API Key |
+| `JWT_SECRET` | **Yes** | Random 32+ character string (`openssl rand -hex 32`); enforced in `NODE_ENV=production` |
 | `NODE_ENV` | **Yes** | `production` |
-| `DEFAULT_STREAMING_REGION` | No | `US` (or your preferred country code) |
+| `CRON_SECRET` | Recommended | Bearer secret verified by `/api/mirrors/check` and `/api/cache/warm` crons |
+| `DEFAULT_STREAMING_REGION` | No | Default region code (e.g. `US`) |
 
-> 💡 **Tip:** Select all environments (Production, Preview, Development) for these variables.
-
-### Step 4: Click Deploy
-1. Click **Deploy**.
-2. Vercel will install workspace dependencies, compile the Vite React client, package the serverless function, and deploy your site in ~1 minute.
-
----
-
-## Post-Deployment Smoke Verification
-
-Once your deployment is live at `https://<your-project>.vercel.app`:
-
-### 1. Test Health & Database Connectivity
-Open in your browser:
-```
-https://<your-project>.vercel.app/api/health
-```
-**Expected Response:**
-```json
-{
-  "status": "ok",
-  "service": "OmniWatch Unified Hub API",
-  "version": "2.0.0",
-  "environment": "production",
-  "database": {
-    "engine": "Neon Serverless PostgreSQL",
-    "status": "connected",
-    "latencyMs": 85,
-    "error": null
-  },
-  "timestamp": "..."
-}
-```
-
-### 2. Verify Frontend & Catalog
-1. Open the root URL `https://<your-project>.vercel.app`.
-2. Verify trending movies, anime, and TV series render with posters and metadata.
-3. Click **Sign In** and log in with your primary credentials:
-   - **Email:** `makisanis106@gmail.com`
-   - **Password:** `OutCast106`
-4. Confirm your catalog and watchlist load seamlessly.
-
-### 3. Verify Vercel Cron Jobs
-1. In your Vercel Dashboard, go to your project → **Settings** → **Cron Jobs**.
-2. Confirm the scheduled job is active:
-   - **Path:** `/api/mirrors/check`
-   - **Schedule:** `0 4 * * *` (Daily at 04:00 UTC)
+### Step 4: Deploy & Smoke Verify
+After deployment completes:
+1. Check `https://<your-project>.vercel.app/api/health` → expects HTTP `200` with `"status": "ok"` and `"engine": "Neon Serverless PostgreSQL"`.
+2. Open the root URL, verify Global Discovery pagination (`>200` records, smooth page/cursor progression), and sign in to verify your personal catalog.
+3. Verify Vercel **Settings → Cron Jobs** shows `/api/mirrors/check` (`0 4 * * *`) and `/api/cache/warm` (`0 5 * * *`).
 
 ---
 
@@ -109,16 +60,16 @@ https://<your-project>.vercel.app/api/health
 
 | Feature | Local (`npm run dev`) | Production (Vercel) |
 |---|---|---|
-| **Database** | SQLite (`node:sqlite` WAL) or Neon | Neon Serverless PostgreSQL |
-| **API Server** | Node Express daemon on port 5000 | Vercel Serverless Function (`api/index.js`) |
-| **Client** | Vite HMR Dev Server on port 5170 | Vercel Global Edge CDN |
-| **API Path** | Proxied `/api` → `localhost:5000` | Rewritten `/api/(.*)` → `/api` serverless handler |
-| **Mirror Checks**| Background timer (every 12h) | Vercel Cron (every 6h) |
+| **Database** | SQLite (`USE_SQLITE=1`) or Neon (`DATABASE_URL`) | Neon Serverless PostgreSQL |
+| **API Server** | Express (`apps/server/src/index.js`) on port `5000` | Vercel Serverless Function (`api/index.js`) |
+| **Client** | Vite dev server on port `5170` (`/api` proxied to `5000`) | Static bundle in `apps/client/dist` |
+| **Rewrites** | Vite dev proxy | `vercel.json` (`/api/(.*)` → `/api`, `/(.*)` → `/index.html`) |
+| **Cron Tasks** | On-demand via API | Vercel Cron (`0 4 * * *` mirrors, `0 5 * * *` cache warm) |
 
 ---
 
 ## Troubleshooting
 
-- **500 on database queries:** Verify `DATABASE_URL` in Vercel Settings has `sslmode=require` and points to the pooled Neon endpoint (`-pooler`).
-- **TMDB poster/media missing:** Ensure `TMDB_API_KEY` is added to Vercel Environment Variables.
-- **Redirection / 404 on page refresh:** Handled automatically by `vercel.json` rewrites (`/(.*)` -> `/index.html`).
+- **`JWT_SECRET` 500 error in production:** Ensure `JWT_SECRET` (or `AUTH_JWT_SECRET`) is configured in Vercel Environment Variables (`apps/server/src/auth.js` refuses dev fallback secrets when `NODE_ENV=production`).
+- **Database 500/503 errors:** Confirm `DATABASE_URL` includes `sslmode=require` and uses the pooled `-pooler` Neon hostname.
+- **SPA refresh 404s:** Handled by the `/(.*) -> /index.html` rewrite in `vercel.json`.
