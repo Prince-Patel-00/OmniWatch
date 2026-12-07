@@ -1,28 +1,24 @@
 # OmniWatch Project
 
 **Status:** ACTIVE  
-**Current Milestone:** v2.6 Vercel Cloud Deployment & Serverless Production  
-**Last Updated:** 2026-10-09
+**Current Milestone:** v2.7 Performance, Keyset Scalability & Architecture Hardening  
+**Last Updated:** 2026-12-07
 
 ## Vision
-Deploy OmniWatch seamlessly to Vercel as a production-grade cloud application with automated GitHub CI/CD, Neon Serverless PostgreSQL persistence, unified Vite SPA delivery, serverless Express API routing, and automated mirror health checks.
+Scale OmniWatch's Global Discovery, database layer, and frontend architecture so large Neon PostgreSQL catalogs (2,000+ titles and growing) paginate smoothly without URL/offset bottlenecks, stay consistent across SQLite and PostgreSQL, avoid cold-query provider stalls, and maintain clean modular UI components.
+
+## Current State (Post v2.6)
+- Deployed on Vercel with Neon Serverless PostgreSQL and local SQLite parity (`113/113` tests passing).
+- Post-v2.6 fixes & Spike 001 uncovered key next-wave improvements:
+  - `excludeIds` GET query strings hit `HTTP 431` at `925` IDs (`16,375` B), and client-side `hideInCatalog` leaves sparse/empty pages when a full page matches catalog items.
+  - `db.js` and `db_neon.js` query divergence causes subtle drift (e.g., `title_asc` collation, `LIMIT` filtering).
+  - Cold trending/search queries incur 1.5–3s multi-provider stalls when cache runs short.
+  - `MediaDetailModal.jsx` (>80 KB) combines unrelated UI sub-concerns in a single monolith.
 
 ## Milestone History
-- **v2.5 OmniWatch Core Rebuild:** User authentication, multi-tenant catalogs, UI cleanup, dedicated Watchlist view, and modern pagination (Verified & Complete).
-- **v2.6 Vercel Cloud Deployment & Serverless Production (Current):** End-to-end cloud deployment on Vercel with Neon Serverless Postgres and GitHub automated deployments.
-
-## Active Requirements (v2.6)
-- **REQ-VERCEL-01:** Serverless Database & Runtime Hardening: Safeguard Express API against ephemeral filesystem limitations and decouple `node:sqlite` so Vercel Serverless Functions running against Neon PostgreSQL boot cleanly without native module failures.
-- **REQ-VERCEL-02:** Monorepo Vercel Configuration & Rewrites: Audit and optimize `vercel.json` routing rules for `/api/(.*)` Express serverless execution, SPA fallback (`/index.html`), static caching, and cron jobs (`/api/mirrors/check`).
-- **REQ-VERCEL-03:** Cloud Database Auto-Provisioning & Pooling: Verify Neon Serverless PostgreSQL auto-migration, connection pooling, and multi-user data integrity under serverless cold-starts.
-- **REQ-VERCEL-04:** Cloud Health & Diagnostics Endpoint: Expose `/api/health` providing database ping, active driver (Neon vs SQLite), and serverless execution metrics.
-- **REQ-VERCEL-05:** Production Build Verification & GitHub Deployment Guide: Ensure production bundle optimization, zero-error `npm run build`, and complete step-by-step documentation for environment variables and GitHub Vercel deployment.
-
-## Milestone Phases
-- **Phase 1:** Serverless Database & Runtime Hardening (Neon Postgres & SQLite Decoupling)
-- **Phase 2:** Vercel Routing, Monorepo Build Scripts & Rewrites Optimization
-- **Phase 3:** Cloud Health Check, Security & Environment Secrets
-- **Phase 4:** Production Smoke Verification & GitHub-to-Vercel Deployment Guide
+- **v2.5 OmniWatch Core Rebuild:** Multi-tenant authentication, personal catalogs, Watchlist view.
+- **v2.6 Vercel Cloud Deployment & Serverless Production:** Shipped ([v2.6-ROADMAP.md](./milestones/v2.6-ROADMAP.md)).
+- **v2.7 Performance, Keyset Scalability & Architecture Hardening (Active):** Cursor pagination + server-side catalog exclusion, dual-DB shared query/filter helpers, cache warming + cron sync, and `MediaDetailModal.jsx` decomposition.
 
 ## Evolution
 This document evolves at phase transitions and milestone boundaries.
